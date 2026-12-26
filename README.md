@@ -1,4 +1,8 @@
-# KamiFG
+# KamiFG Galaxy Edition
+
+Samsung Galaxy S24 / S25 / S26 Ultra · Snapdragon SM8650 / SM8750 / SM8850 · One UI 7 / 8 / 9
+
+Based on [Goubata/KamiFG v1.7.0](https://github.com/Goubata/KamiFG/tree/v1.7.0).
 
 **GPU + NPU cooperative frame generation for Android games — Vulkan and OpenGL ES.**
 Any source frame rate → the frame rate you choose, with native-like smoothness.
@@ -111,24 +115,29 @@ flowchart TB
 - **エラスティック・タイムライン** (独自): ゲームが一瞬引っかかったとき、止まった後に動きを飛ばさず、少し速めて (1.25 倍) なめらかに追いつく
 - **ちらつき抑制** (任意): 実フレーム 2 枚の間で生成する全フレームに同じ動きの選択を使い、生成フレーム同士のちらつきを抑える
 - **NPU ランタイムの自動選択**: 端末内蔵の QNN を優先し、アプリからの利用を拒否する機種では同梱の QAIRT で再試行
-- **リフレッシュレート固定** (アプリごと): 起動中だけ画面を指定 Hz に固定し可変リフレッシュを無効化。60/120fps の頭打ちを防止
+- **自動 (Galaxy ARR / LTPO 温存)** ではゲームが前面にある間だけ GameManager に FPS を指定します。端末全体の最低 Hz を変更せず、補間中にウィンドウごとに表示 Hz をリクエストします。静止が続いたときや補間を止めたときはリクエストを解除します。実際の Hz はゲームと端末の制御に依存します。
+- **システム任せ** ではリフレッシュレートの指定を行いません。**パネル固定** を明示的に選んだときだけ、一時的に端末全体の最低・最高 Hz を変更します。画面消灯時、ゲーム終了時、別アプリへの切り替え時に解除します。
 - **HUD**: 元の FPS → 補間後の FPS、倍率、生成割合、画面 Hz、NPU/GPU 時間、消費電力 (項目ごとに切替)
 - **設定アプリ**: アプリごとの設定、プリセット、クイック設定タイル、モニター、セルフテスト、起動時のアップデート確認 (ワンタップ更新)。
   アプリは常駐せず、HUD は KamiFG を設定したゲームの実行中だけ表示
 
-実測 (Snapdragon / Adreno 829、1440×3168 / 120Hz): 実フレームあたり GPU 約 1〜2ms、生成 1 枚あたり約 1〜2ms、NPU 約 2.3ms。
+上流版の実測 (Snapdragon / Adreno 829、1440×3168 / 120Hz): 実フレームあたり GPU 約 1〜2ms、生成 1 枚あたり約 1〜2ms、NPU 約 2.3ms。
 
 ### 使い方
 1. Releases の `KamiFG-<version>.zip` を KernelSU / Magisk / APatch でインストールして再起動 (アプリも自動でインストールされます)
-2. KamiFG アプリでゲームを選び、プリセット (例: 「神」) を選んで保存
+2. KamiFG アプリでゲームを選び、「Galaxy LTPO 120（ARR 省電力）」を選んで保存
 3. ゲームを起動。状態タブの「セルフテスト」で端末上の動作を確認できます
 
-ログ: `logcat -s kamifg`
+「状態」には SoC、最低 Hz の設定値、ウォッチャーの稼働状態、ランタイムの配置を表示します。最低 Hz はパネルの瞬間的な駆動周波数ではありません。固定が残った場合は「LTPO 緊急復元」で最低 Hz をシステム既定に戻せます。
+
+ログを保存するには全体設定または有効なゲームの「詳細設定」で「詳細ログ」をオンにします。確認後はオフにすると収集が止まります。
+
+既存の管理アプリと APK の署名が異なる場合は自動更新できません。既存アプリは自動削除されません。
 
 ### ビルド
-必要: Android SDK + NDK 27、clang/lld、glslangValidator、spirv-opt (任意)
+Linux または macOS で Android SDK 37、NDK、JDK 21、Python 3、glslangValidator、zip を用意してください。spirv-opt は任意です。NDK 付属の LLVM を自動選択します。
 
-    GLSLANG=glslangValidator SPIRV_OPT=spirv-opt ./build-all.sh   # -> dist/KamiFG-<ver>.zip / .apk
+    ./build-all.sh
 
 Qualcomm AI Runtime (ヘッダと HTP ランタイム) は初回ビルド時に `tools/fetch-qairt.py` が公開 SDK から
 必要なファイルだけ取得します。端末に QNN ランタイムがある場合はそちらを優先します。
@@ -163,14 +172,14 @@ flowchart LR
   selection.
 - **Efficiency**: still-pixel fast path, static-scene skip, confidence-gated NPU, thermal-aware load.
 - **OpenGL ES** (zero-copy AImageReader → Vulkan), per-app **HDR mode** (SDR → HLG/BT.2020, also while nothing is generated; live tuning from the HUD),
-  (HLG or HDR10/PQ by panel) with paper white, peak, highlight boost, gamma, contrast and saturation controls, per-app **refresh-rate lock** (VRR off), **HUD** with source/output fps and power, in-app updates.
+  (HLG or HDR10/PQ by panel) with paper white, peak, highlight boost, gamma, contrast and saturation controls, per-app **Galaxy ARR / LTPO** preferences, **HUD** with source/output fps and power, in-app updates.
 - **Elastic timeline**: after a game hitch, motion eases back in (runs 1.25x until caught up) instead
   of skipping ahead.
 - Optional **anti-shimmer** (one motion choice per real-frame pair); the NPU runtime falls back to the
   bundled QAIRT when a device's own QNN refuses app sessions.
 
 Install the release zip with KernelSU/Magisk/APatch and reboot, then pick a game and a preset in
-the KamiFG app. Build: `./build-all.sh`. Logs: `logcat -s kamifg`.
+the KamiFG app. **Galaxy LTPO 120** uses GameManager and per-window frame rate requests while keeping the system minimum unchanged. **System default** leaves refresh control to Android. An explicit **panel lock** changes the system limits temporarily. Use **Status → Emergency LTPO recovery** to clear a stuck minimum. Turn on **Verbose log** to collect logs. Build with `./build-all.sh`.
 
 ## License
 

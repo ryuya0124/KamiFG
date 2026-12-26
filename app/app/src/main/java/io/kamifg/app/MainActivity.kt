@@ -100,7 +100,7 @@ fun App() {
     }
     LaunchedEffect(Unit) { reload() }
 
-    // update check on every app start
+    // アプリの起動ごとに更新を確認する。
     var update by remember { mutableStateOf<Updater.Release?>(null) }
     var updMsg by remember { mutableStateOf<String?>(null) }
     var updBusy by remember { mutableStateOf(false) }
@@ -144,7 +144,7 @@ fun App() {
         topBar = {
             TopAppBar(title = {
                 Column {
-                    Text("KamiFG", fontWeight = FontWeight.Bold)
+                    Text("KamiFG Galaxy Edition", fontWeight = FontWeight.Bold)
                     Text(tr("GPU+NPU 協調フレーム生成", "GPU+NPU cooperative frame generation"),
                         style = MaterialTheme.typography.labelSmall)
                 }
@@ -170,7 +170,7 @@ fun App() {
                 Tab.APPS -> AppsTab(apps, configured) { editing = it }
                 Tab.GLOBAL -> GlobalTab(global) { g ->
                     scope.launch {
-                        val ok = withContext(Dispatchers.IO) { Store.saveGlobal(g) }
+                        val ok = withContext(Dispatchers.IO) { Store.saveGlobal(g.copy(panelMaxHz = RefreshRates.max(ctx))) }
                         reload()
                         snack.showSnackbar(if (ok) tr("保存しました", "Saved") else tr("保存に失敗しました", "Save failed"))
                     }
@@ -182,7 +182,7 @@ fun App() {
     }
 }
 
-// ------------------------------------------------------------------ apps
+// 対象アプリの一覧
 @Composable
 fun AppsTab(apps: List<AppEntry>, configured: Map<String, Conf>, onPick: (AppEntry) -> Unit) {
     var query by remember { mutableStateOf("") }
@@ -243,11 +243,12 @@ fun qualityName(q: Conf.Quality) = when (q) {
     Conf.Quality.ULTRA -> tr("最高クオリティ", "Ultra")
 }
 
-// ------------------------------------------------------------------ editor
+// 設定の編集
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppEditor(app: AppEntry, existing: Conf?, global: Conf, onClose: () -> Unit, onSaved: (String) -> Unit) {
     val scope = rememberCoroutineScope()
+    val ctx = LocalContext.current
     var c by remember { mutableStateOf(existing ?: global.copy(enabled = true)) }
     var forceStop by remember { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
@@ -277,7 +278,7 @@ fun AppEditor(app: AppEntry, existing: Conf?, global: Conf, onClose: () -> Unit,
                     busy = true
                     scope.launch {
                         val ok = withContext(Dispatchers.IO) {
-                            Store.saveApp(app.pkg, c).also { if (it && forceStop) Root.run("am force-stop ${app.pkg}") }
+                            Store.saveApp(app.pkg, c.copy(panelMaxHz = RefreshRates.max(ctx))).also { if (it && forceStop) Root.run("am force-stop ${app.pkg}") }
                         }
                         busy = false
                         onSaved(if (ok) tr("保存しました。次回起動から反映されます", "Saved. Applies on next launch") else tr("保存に失敗しました", "Save failed"))
@@ -356,7 +357,7 @@ fun ConfEditor(c: Conf, onChange: (Conf) -> Unit) {
             Conf.Mode.TARGET -> tr("元のFPSがいくつでも (可変でも)、指定したFPSまで補間します。元が目標以上なら自動で素通し。",
                 "Any (even fluctuating) source fps is interpolated up to the target. Above the target it passes through.")
             Conf.Mode.MULTIPLIER -> tr("元のFPS×倍率で出力します (画面Hzが上限)。", "Outputs source fps × N (capped at display Hz).")
-            Conf.Mode.AUTO -> tr("画面の現在のリフレッシュレートまで補間します。", "Interpolates up to the current display refresh rate.")
+            Conf.Mode.AUTO -> tr("現在の解像度で使える最大 Hz を目標にします。", "Targets the highest refresh rate at the current resolution.")
         }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
     )
     when (c.mode) {
@@ -388,12 +389,12 @@ fun ConfEditor(c: Conf, onChange: (Conf) -> Unit) {
     Section(tr("クオリティ", "Quality"))
     ChoiceRow(Conf.Quality.entries, c.quality, { qualityName(it) }) { onChange(c.copy(quality = it)) }
 
-    Section(tr("リフレッシュレート (このアプリの間だけ固定・可変リフレッシュ無効)", "Refresh rate (locked while this app is in front, VRR off)"),
-        tr("「自動」は補間の目標fpsに画面を固定します。60fpsや120fpsに頭打ちになる場合はここで固定してください。",
-            "\"Auto\" locks the panel to the frame-generation target. Use this if output gets stuck at 60 or 120 fps."))
-    ChoiceRow(listOf(-1, 0) + rates.filter { it >= 30 }.sortedDescending(), c.refreshHz, {
-        when (it) { -1 -> tr("自動", "Auto"); 0 -> tr("システム任せ", "System"); else -> "$it Hz" }
-    }) { onChange(c.copy(refreshHz = it)) }
+    Section(tr("リフレッシュレート", "Refresh rate"),
+        tr("自動ではゲームごとに FPS を指定し、端末の最低 Hz は変更しません。パネル固定はゲームが前面にある間だけ有効です。",
+            "Auto requests a rate for this game and keeps the system minimum unchanged. A panel lock applies only in the foreground."))
+    ChoiceRow(listOf(-1, 0) + rates.sortedDescending(), c.refreshHz, RefreshRates::label) {
+        onChange(c.copy(refreshHz = it))
+    }
 
     Section(tr("画面の乱れ対策", "Artifact protection"))
     SwitchRow(tr("HUD/UI保護", "HUD/UI protection"), c.hudProtect, tr("静止した文字やボタンをくっきり保つ", "Keeps static text and buttons crisp")) { onChange(c.copy(hudProtect = it)) }
@@ -515,13 +516,13 @@ fun ConfEditor(c: Conf, onChange: (Conf) -> Unit) {
         Slider(c.extraImages.toFloat(), { onChange(c.copy(extraImages = it.toInt())) }, valueRange = 2f..4f, steps = 1)
         SwitchRow(tr("FIFOを強制 (均等ペーシング)", "Force FIFO (even pacing)"), c.forceFifo) { onChange(c.copy(forceFifo = it)) }
         SwitchRow(tr("表示タイミング指定 (GOOGLE_display_timing)", "Display timing (GOOGLE_display_timing)"), c.displayTiming) { onChange(c.copy(displayTiming = it)) }
-        SwitchRow(tr("画面Hzを目標FPSに合わせる", "Vote display rate = target"), c.frameRateVote) { onChange(c.copy(frameRateVote = it)) }
+        SwitchRow(tr("補間中に表示 Hz をリクエスト", "Request display rate during generation"), c.frameRateVote) { onChange(c.copy(frameRateVote = it)) }
         SwitchRow(tr("統計を書き出す (オーバーレイ用)", "Write stats (overlay)"), c.stats) { onChange(c.copy(stats = it)) }
         SwitchRow(tr("詳細ログ", "Verbose log"), c.debugLog) { onChange(c.copy(debugLog = it)) }
     }
 }
 
-// ------------------------------------------------------------------ global
+// 全体設定
 @Composable
 fun GlobalTab(global: Conf, onSave: (Conf) -> Unit) {
     val ctx = LocalContext.current
@@ -569,7 +570,7 @@ fun GlobalTab(global: Conf, onSave: (Conf) -> Unit) {
     }
 }
 
-// ------------------------------------------------------------------ monitor
+// 統計の表示
 @Composable
 fun MonitorTab(apps: List<AppEntry>, configured: Map<String, Conf>) {
     var stats by remember { mutableStateOf<Map<String, Map<String, String>>>(emptyMap()) }
@@ -628,15 +629,19 @@ fun npuName(s: String?) = when (s) {
     else -> s ?: "-"
 }
 
-// ------------------------------------------------------------------ status
+// 端末の状態
 @Composable
 fun StatusTab(configured: Map<String, Conf>) {
     val scope = rememberCoroutineScope()
     var info by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var msg by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) { info = withContext(Dispatchers.IO) { Status.collect() } }
+    var restoring by remember { mutableStateOf(false) }
+    var restoreResult by remember { mutableStateOf("") }
+    suspend fun refresh() { info = withContext(Dispatchers.IO) { Status.collect() } }
+    LaunchedEffect(Unit) { refresh() }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
         PermissionCard()
+        Section(tr("Galaxy の状態", "Galaxy status"))
         if (info.isEmpty()) CircularProgressIndicator()
         info.forEach { (k, v) ->
             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
@@ -647,6 +652,20 @@ fun StatusTab(configured: Map<String, Conf>) {
         }
         Spacer(Modifier.height(16.dp))
         val ctx = LocalContext.current
+        Text(tr("緊急復元は固定とゲーム別の指定を解除し、最低 Hz をシステムの初期値に戻します。保存したプリセットは残ります。",
+            "Emergency recovery releases the active overrides and resets the minimum refresh rate to the system default. Saved presets are kept."),
+            style = MaterialTheme.typography.bodySmall)
+        Button(enabled = !restoring && info.isNotEmpty(), onClick = {
+            restoring = true
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) { Status.restoreLtpo() }
+                restoreResult = if (ok) tr("最低 Hz を初期値に戻しました", "Minimum refresh rate reset")
+                                else tr("復元を確認できませんでした。モジュールと root 権限を確認してください。", "Recovery could not be verified. Check the module and root access.")
+                refresh()
+                restoring = false
+            }
+        }) { Text(if (restoring) tr("復元中…", "Restoring…") else tr("LTPO 緊急復元", "Emergency LTPO recovery")) }
+        if (restoreResult.isNotBlank()) Text(restoreResult, style = MaterialTheme.typography.bodySmall)
         var selftest by remember { mutableStateOf<String?>(null) }
         val life = androidx.lifecycle.compose.LocalLifecycleOwner.current
         DisposableEffect(life) {
@@ -687,6 +706,60 @@ fun StatusTab(configured: Map<String, Conf>) {
 }
 
 object Status {
+    private const val WATCHER = "/data/adb/modules/kamifg/kamifg-watch.sh"
+    private const val RUNTIME = "/data/adb/kamifg/runtime"
+
+    fun restoreLtpo(): Boolean = Root.run(
+        "grep -q -- '--recover)' $WATCHER && sh $WATCHER --recover"
+    ).ok
+
+    private fun galaxyStatus(): List<Pair<String, String>> {
+        val values = Root.out(
+            "echo manufacturer=\$(getprop ro.soc.manufacturer); " +
+                "echo model=\$(getprop ro.soc.model); echo board=\$(getprop ro.board.platform); " +
+                "if [ -e /dev/fastrpc-cdsp ]; then echo fastrpc=\$(ls -l /dev/fastrpc-cdsp | cut -d' ' -f1); " +
+                "else echo fastrpc=absent; fi; " +
+                "echo min=\$(settings get system min_refresh_rate); echo peak=\$(settings get system peak_refresh_rate); " +
+                "echo mode=\$(settings get system refresh_rate_mode); " +
+                "p=\$(cat ${Store.DIR}/.watch.pid 2>/dev/null); " +
+                "if [ -n \"\$p\" ] && grep -q kamifg-watch.sh /proc/\$p/cmdline 2>/dev/null; then echo pid=\$p; fi; " +
+                "if [ -s $RUNTIME/lib/libQnnHtp.so ] && [ -s $RUNTIME/models/kflow_v1.kfm ]; then echo runtime=1; fi; " +
+                "echo models=\$(ls $RUNTIME/models/*.kfm 2>/dev/null | wc -l)"
+        ).orEmpty().lineSequence().filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=').trim() }
+        return galaxyStatus(values)
+    }
+
+    internal fun galaxyStatus(values: Map<String, String>): List<Pair<String, String>> {
+        // ノードが見えないだけの Qualcomm 端末と、取得に失敗した場合を区別する。
+        val manufacturer = values["manufacturer"].orEmpty().lowercase()
+        val nonQcomModel = Regex("^(mt[0-9]|exynos|s5e|gs[0-9]|tensor|kirin)", RegexOption.IGNORE_CASE)
+        val gpuOnly = values["fastrpc"] == "absent" &&
+            listOf("qti", "qcom", "qualcomm").none { manufacturer.startsWith(it) } &&
+            (manufacturer !in setOf("", "unknown", "null") ||
+                listOf("model", "board").any { nonQcomModel.containsMatchIn(values[it].orEmpty()) })
+        val runtime = when {
+            gpuOnly -> I18n.gpuOnlyRuntime
+            values["runtime"] == "1" -> RUNTIME
+            else -> tr("未展開", "Missing") + " · $RUNTIME"
+        }
+        val min = values["min"]
+        val peak = values["peak"]
+        val status = when {
+            min == "null" -> tr("システム既定", "System default")
+            min?.toFloatOrNull() == null -> tr("不明", "Unknown")
+            min.toFloat() == peak?.toFloatOrNull() && values["mode"] == "1" -> tr("$min Hz（固定の可能性）", "$min Hz (possible lock)")
+            else -> "$min Hz"
+        }
+        return listOf(
+            "SoC" to (values["model"]?.ifBlank { null } ?: values["board"] ?: "?"),
+            tr("LTPO 最低 Hz", "LTPO minimum") to status,
+            tr("ウォッチャー", "Watcher") to (values["pid"]?.let { tr("稼働中 (PID $it)", "Running (PID $it)") } ?: tr("停止中", "Stopped")),
+            tr("NPU ランタイム", "NPU runtime") to runtime,
+            tr("NPU モデル", "NPU models") to (if (gpuOnly) I18n.gpuOnlyModels else values["models"] ?: "?"),
+            "fastrpc" to (values["fastrpc"]?.takeUnless { it == "absent" } ?: tr("なし", "none"))
+        )
+    }
+
     fun collect(): List<Pair<String, String>> {
         val l = mutableListOf<Pair<String, String>>()
         l += tr("root", "root") to (if (Root.available()) "OK" else "NG")
@@ -701,10 +774,7 @@ object Status {
             else -> tr("見つかりません (Zygisk 必須)", "not found (Zygisk required)")
         }
         l += "Zygisk" to zyg
-        l += "SoC" to (Root.out("getprop ro.soc.model")?.ifBlank { null } ?: Root.out("getprop ro.board.platform") ?: "?")
-        l += tr("NPU ランタイム", "NPU runtime") to (if (Root.run("[ -f /data/local/tmp/kamifg/lib/libQnnHtp.so ]").ok) "QAIRT 2.45 OK" else tr("未展開 (再起動してください)", "missing (reboot)"))
-        l += tr("NPU モデル", "NPU models") to (Root.out("ls /data/local/tmp/kamifg/models 2>/dev/null | wc -l")?.trim()?.let { "$it" } ?: "0")
-        l += "fastrpc" to (Root.out("ls -l /dev/fastrpc-cdsp 2>/dev/null | cut -d' ' -f1") ?: tr("なし", "none"))
+        l += galaxyStatus()
         return l
     }
 
@@ -712,7 +782,7 @@ object Status {
         "{ echo '=== KamiFG diagnostic'; date; getprop ro.product.model; getprop ro.soc.model; uname -a; " +
             "echo '--- module'; cat /data/adb/modules/kamifg/module.prop; ls -la /data/adb/modules/kamifg; " +
             "echo '--- config'; cat /data/adb/kamifg/global.conf; for f in /data/adb/kamifg/apps/*.conf; do echo \"## \$f\"; cat \"\$f\"; done; " +
-            "echo '--- runtime'; ls -lZ /data/local/tmp/kamifg/lib /data/local/tmp/kamifg/models; ls -lZ /dev/fastrpc-cdsp; " +
+            "echo '--- runtime'; ls -lZ $RUNTIME/lib $RUNTIME/models; ls -lZ /dev/fastrpc-cdsp; " +
             "echo '--- system'; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.board.platform; " +
             "getprop ro.hardware.vulkan; getprop ro.hardware.egl; ls /data/adb/modules; " +
             "dumpsys SurfaceFlinger 2>/dev/null | grep -m3 -iE 'GLES|Vulkan|driver'; " +
@@ -724,7 +794,7 @@ object Status {
             "dumpsys activity services io.kamifg.app 2>/dev/null | grep -E 'ServiceRecord|isForeground' | head -4; " +
             "dumpsys window windows 2>/dev/null | grep -A3 'Window{.*io.kamifg.app}' | head -8; " +
             "logcat -d 2>/dev/null | grep -iE 'io.kamifg.app' | grep -iE 'denied|not allowed|block|forbid|overlay|fail' | tail -n 20; " +
-            "echo '--- boot log'; cat \$(ls -r /data/adb/kamifg/log/kamifg.log*) 2>/dev/null | grep -v 'display refresh' | tail -n 400; " +
+            "echo '--- debug log'; cat /data/adb/kamifg/log/kamifg.log* 2>/dev/null | grep -v 'display refresh' | tail -n 400; " +
             "for f in /data/adb/kamifg/apps/*.conf; do p=\${f##*/}; p=\${p%.conf}; d=/proc/1/root/data/data/\$p/cache; " +
             "echo \"=== game \$p\"; cat \$d/kamifg_stats 2>/dev/null; echo '--- game log'; " +
             "grep -v 'display refresh' \$d/kamifg_log.txt 2>/dev/null | tail -n 300; " +
@@ -737,7 +807,7 @@ object Status {
 }
 
 
-// Panel peak luminance in nits (HDR capabilities of the built-in display)
+// 内蔵ディスプレイの HDR 情報から取得したピーク輝度（ニト）
 @Suppress("DEPRECATION")
 fun panelNits(ctx: android.content.Context): Int = try {
     val dm = ctx.getSystemService(android.hardware.display.DisplayManager::class.java)
@@ -746,7 +816,7 @@ fun panelNits(ctx: android.content.Context): Int = try {
 } catch (_: Throwable) { 1000 }
 
 
-// Transfer function for the HDR output: HLG when the panel lists it, otherwise HDR10 (PQ)
+// HDR の伝達関数にはパネルが対応していれば HLG を、その他の場合は HDR10（PQ）を使う。
 @Suppress("DEPRECATION")
 fun panelTf(ctx: android.content.Context): String = try {
     val dm = ctx.getSystemService(android.hardware.display.DisplayManager::class.java)
@@ -760,8 +830,8 @@ fun panelTf(ctx: android.content.Context): String = try {
 } catch (_: Throwable) { "hlg" }
 
 
-// Permissions the HUD needs. With root, "display over other apps" is granted silently;
-// otherwise the UI offers the system screen. Notifications keep the HUD service alive.
+// HUD の重ね合わせ権限はルート権限があれば自動で付与し、それ以外は設定画面へ案内する。
+// HUD サービスを維持するために通知を使う。
 fun ensurePermissions(a: android.app.Activity) {
     if (android.os.Build.VERSION.SDK_INT >= 33 &&
         a.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
@@ -769,12 +839,11 @@ fun ensurePermissions(a: android.app.Activity) {
     val prefs = a.getSharedPreferences("kfg", android.content.Context.MODE_PRIVATE)
     Thread {
         if (!Settings.canDrawOverlays(a)) Root.run("appops set ${a.packageName} SYSTEM_ALERT_WINDOW allow")
-        // the root watcher (refresh lock + HUD start) must be running: restart it if a ROM or
-        // root manager killed it after boot
+        // 起動後にシステムやルート管理アプリが監視を停止した場合は、周波数固定と HUD 起動のために再開する。
         Root.run("p=\$(cat /data/adb/kamifg/.watch.pid 2>/dev/null); grep -q kamifg-watch /proc/\$p/cmdline 2>/dev/null || " +
             "{ [ -f /data/adb/modules/kamifg/kamifg-watch.sh ] && [ ! -f /data/adb/modules/kamifg/disable ] && " +
             "setsid sh /data/adb/modules/kamifg/kamifg-watch.sh </dev/null >/dev/null 2>&1 & }")
-        // the HUD is on by default; keep the watcher's flag file in step with the switch
+        // 既定で有効な HUD のスイッチと、監視用のフラグファイルを同期する。
         OverlayService.setEnabled(a, OverlayService.enabled(a))
     }.start()
 }

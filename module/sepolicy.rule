@@ -1,4 +1,4 @@
-# KamiFG: NPU (fastrpc/dmabuf), runtime in /data/local/tmp/kamifg, inline hooks in libvulkan
+# 永続ランタイムは apk_data_file、旧パスは shell_data_file 経由で参照する。
 allow untrusted_app vendor_qdsp_device chr_file { open read write ioctl getattr map }
 allow untrusted_app vendor_dmabuf_system_heap_device chr_file { open read ioctl getattr map }
 allow untrusted_app dmabuf_system_heap_device chr_file { open read ioctl getattr map }

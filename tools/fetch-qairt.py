@@ -2,7 +2,7 @@
 """Fetches the Qualcomm AI Runtime (QAIRT) headers and HTP runtime libraries used by KamiFG
 from Qualcomm's public SDK download, extracting only the needed files (HTTP range requests,
 no full 1.6 GB download). Output: third_party/qairt/."""
-import os, pathlib, re, struct, sys, urllib.request, zlib
+import http.client, pathlib, re, struct, time, urllib.request, zlib
 
 VER = '2.45.0.260326'
 URL = f'https://apigwx-aws.qualcomm.com/qsc/public/v1/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/{VER}/v{VER}.zip'
@@ -14,8 +14,20 @@ out = pathlib.Path(__file__).resolve().parent.parent / 'third_party/qairt'
 
 def rng(a, b):
     r = urllib.request.Request(URL, headers={'Range': f'bytes={a}-{b}'})
-    with urllib.request.urlopen(r, timeout=600) as f:
-        return f.read(), f.headers.get('Content-Range', '')
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(r, timeout=600) as f:
+                cr = f.headers.get('Content-Range', '')
+                if not cr.startswith(f'bytes {a}-{b}/'):
+                    raise OSError(f'Unexpected range: {cr}')
+                data = f.read()
+                if len(data) != b - a + 1:
+                    raise OSError('Incomplete range')
+                return data, cr
+        except (OSError, http.client.HTTPException):
+            if attempt == 4:
+                raise
+            time.sleep(2 ** attempt)
 
 
 _, cr = rng(0, 0)
@@ -29,6 +41,7 @@ if cd_off == 0xffffffff:
 cd, _ = rng(cd_off, cd_off + cd_size - 1)
 p = n = 0
 while p < len(cd) and cd[p:p + 4] == b'PK\x01\x02':
+    crc = struct.unpack_from('<I', cd, p + 16)[0]
     meth = struct.unpack_from('<H', cd, p + 10)[0]
     csz, usz = struct.unpack_from('<II', cd, p + 20)
     nl, el, cl = struct.unpack_from('<HHH', cd, p + 28)
@@ -48,13 +61,20 @@ while p < len(cd) and cd[p:p + 4] == b'PK\x01\x02':
     m = WANT.search(name)
     if not m:
         continue
+    # 途中で通信が切れた場合は、サイズと CRC が一致する取得済みファイルを再利用する。
+    dst = out / m.group(1)
+    if dst.is_file() and dst.stat().st_size == usz and zlib.crc32(dst.read_bytes()) == crc:
+        continue
     h, _ = rng(lho, lho + 29)
     nl2, el2 = struct.unpack_from('<HH', h, 26)
     d, _ = rng(lho + 30 + nl2 + el2, lho + 30 + nl2 + el2 + csz - 1)
     if meth == 8:
         d = zlib.decompress(d, -15)
-    dst = out / m.group(1)
+    if len(d) != usz or zlib.crc32(d) != crc:
+        raise ValueError(f'Invalid data: {name}')
     dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_bytes(d)
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    tmp.write_bytes(d)
+    tmp.replace(dst)
     n += 1
 print(f'fetched {n} files into {out}')

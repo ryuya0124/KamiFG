@@ -8,7 +8,7 @@ import java.net.URL
 
 /** Checks GitHub releases and installs a newer module zip + app APK (root). */
 object Updater {
-    private const val API = "https://api.github.com/repos/Goubata/KamiFG/releases/latest"
+    private const val API = "https://api.github.com/repos/ryuya0124/KamiFG/releases/latest"
 
     data class Release(val version: String, val notes: String, val zipUrl: String?, val apkUrl: String?)
 

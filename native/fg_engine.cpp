@@ -30,6 +30,7 @@ extern "C" uint32_t __system_property_serial(const prop_info *pi);
 #include <algorithm>
 
 #include "fg.h"
+#include "galaxy.h"
 #include "log.h"
 #include "npu.h"
 #include "shaders_spv.h"
@@ -305,6 +306,11 @@ struct FgSwapchain {
     int64_t lag = 0;  // elastic timeline: how far content time runs behind the nominal clock
     int64_t refresh = 0;    // display refresh period (ns)
     int64_t refresh_t = 0;  // last refresh re-read
+    int panel_max = 0;
+    int voted_hz = 0;
+    int64_t next_vote = 0;
+    int64_t thermal_t = 0;
+    int requested_perf = -1;
     int thermal = 0;        // AThermal status
     double last_zero = 0, last_motion = 0;
     uint64_t accel_seq = 0;  // pair (by b.seq) the speed-continuity curve was computed for
@@ -717,9 +723,10 @@ bool setup(FgSwapchain *s) {
     }
 
     uint32_t n = 0;
-    f.GetSwapchainImagesKHR(dev, s->sc, &n, nullptr);
+    if (f.GetSwapchainImagesKHR(dev, s->sc, &n, nullptr) != VK_SUCCESS || !n) return false;
     s->scimg.resize(n);
-    f.GetSwapchainImagesKHR(dev, s->sc, &n, s->scimg.data());
+    if (f.GetSwapchainImagesKHR(dev, s->sc, &n, s->scimg.data()) != VK_SUCCESS || !n) return false;
+    s->scimg.resize(n);
 
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
@@ -2287,17 +2294,42 @@ void light_live(FgSwapchain *s) {
     LOGI("fg: lighting live %s (ao %d refl %d bloom %d rays %d)", c.light ? "on" : "off", ao, refl, bloom, rays);
 }
 
-void vote_frame_rate(FgSwapchain *s) {
-    if (!s->win || !s->cfg.frame_rate_vote) return;
-    float rate = s->cfg.mode == FG_MODE_TARGET ? (float)s->cfg.target_fps : 0.0f;
-    if (s->cfg.mode == FG_MODE_AUTO || s->cfg.mode == FG_MODE_MULTIPLIER) rate = 0.0f;  // panel max
-    if (rate <= 0) return;
-    // direct call (API 31), same reason as hdr_set
-    int32_t r = ANativeWindow_setFrameRateWithChangeStrategy(s->win, rate, 1 /* FIXED_SOURCE */, 1 /* ALWAYS */);
-    if (r) r = ANativeWindow_setFrameRate(s->win, rate, 1);
-    static bool logged = false;
-    if (!logged || r) LOGI("fg: frame rate vote %.0f Hz (rc %d)", rate, r);
-    logged = true;
+// 生成の開始・終了は即時、倍率モードの小刻みな変動だけは間引く。
+void vote_frame_rate(FgSwapchain *s, int hz, int64_t now, bool closing = false) {
+    if (!s->win || !s->cfg.frame_rate_vote || !s->cfg.refresh_hz || s->voted_hz == hz) return;
+    if (!closing && now < s->next_vote && (hz > 0 || s->voted_hz < 0)) return;
+    std::lock_guard<std::mutex> lk(g_win_mu);
+    // 再作成時に古いスワップチェーンから新しい投票を消さない。
+    auto owner = std::find_if(g_win_owner.begin(), g_win_owner.end(),
+                              [s](const auto &entry) { return entry.second == s; });
+    if (owner == g_win_owner.end()) return;
+    const float rate = (float)hz;
+    int32_t rc = ANativeWindow_setFrameRateWithChangeStrategy(s->win, rate, 1, 1);
+    if (rc) rc = ANativeWindow_setFrameRate(s->win, rate, 1);
+    if (rc) {
+        s->voted_hz = -1;
+        s->next_vote = now + 2000000000LL;
+        LOGW("fg: frame rate vote %d Hz failed (%d)", hz, rc);
+    } else {
+        s->voted_hz = hz;
+        s->next_vote = hz ? now + 500000000LL : 0;
+        LOGD("fg: frame rate vote %d Hz", hz);
+    }
+}
+
+// HTP はプロセス内で共有される。別のウィンドウが待機中でも生成中の要求は維持する。
+void update_npu_power(FgSwapchain *s, int perf) {
+    if (!s->npu || !s->npu->ready() || perf == s->requested_perf) return;
+    static std::mutex mu;
+    static std::vector<std::pair<FgSwapchain *, int>> requests;
+    std::lock_guard<std::mutex> lk(mu);
+    requests.erase(std::remove_if(requests.begin(), requests.end(),
+                                  [s](const auto &entry) { return entry.first == s; }), requests.end());
+    s->requested_perf = perf;
+    if (perf >= 0) requests.emplace_back(s, perf);
+    int effective = FG_NPU_EFFICIENT;
+    for (const auto &entry : requests) effective = std::max(effective, entry.second);
+    s->npu->set_perf(effective);
 }
 
 // The panel rate can change at any time (LTPO, a loading screen at 60 Hz, our own vote
@@ -2315,6 +2347,7 @@ void refresh_update(FgSwapchain *s) {
         std::llabs((int64_t)rc.refreshDuration - s->refresh) * 200 > std::max<int64_t>(s->refresh, 1)) {
         LOGI("fg: display refresh %.1f -> %.1f Hz", s->refresh ? 1e9 / s->refresh : 0.0, 1e9 / rc.refreshDuration);
         s->refresh = (int64_t)rc.refreshDuration;
+        s->panel_max = std::max(s->panel_max, (int)std::lround(1e9 / s->refresh));
     }
 }
 
@@ -2334,7 +2367,6 @@ void thermal_update(FgSwapchain *s) {
     if (t == s->thermal) return;
     LOGI("fg: thermal status %d -> %d", s->thermal, t);
     s->thermal = t;
-    if (s->npu && s->npu->ready()) s->npu->set_perf(t >= 2 ? FG_NPU_EFFICIENT : s->cfg.npu_perf);
 }
 
 // How long before its display time a frame is rendered and queued. With explicit
@@ -2350,7 +2382,7 @@ int64_t submit_lead(FgSwapchain *s) {
 int64_t output_period(FgSwapchain *s) {
     const FgConfig &c = s->cfg;
     int64_t O;
-    if (c.mode == FG_MODE_AUTO) O = s->refresh ? s->refresh : 1000000000LL / std::max(c.target_fps, 30);
+    if (c.mode == FG_MODE_AUTO) O = s->refresh ? s->refresh : 1000000000LL / s->panel_max;
     else if (c.mode == FG_MODE_MULTIPLIER) O = s->D > 0 ? s->D / std::max(c.multiplier, 2) : 1000000000LL / 120;
     else O = 1000000000LL / std::max(c.target_fps, 30);
     if (s->refresh) {
@@ -2466,7 +2498,10 @@ void pacer_main(FgSwapchain *s) {
         if (now - s->refresh_t > 500000000LL) {
             s->refresh_t = now;
             refresh_update(s);
-            if ((s->refresh_t / 500000000LL) % 4 == 0) thermal_update(s);
+        }
+        if (now - s->thermal_t >= 2000000000LL) {
+            s->thermal_t = now;
+            thermal_update(s);
         }
 
         hdr_live(s);  // in-game HDR panel (one atomic read per loop when unchanged)
@@ -2477,14 +2512,16 @@ void pacer_main(FgSwapchain *s) {
         // ---- mode decision (hysteresis)
         O = output_period(s);
         double src = s->D ? 1e9 / s->D : 0;
-        double out = 1e9 / O;
+        int limit = cfg.refresh_hz > 0 ? std::min(cfg.refresh_hz, s->panel_max) : s->panel_max;
+        const int desired = fg_desired_rate(cfg, src, limit);
+        // 低 Hz で待機しているパネルでも投票を開始できるよう、生成可否と実際の提示周期を分ける。
+        double out = cfg.frame_rate_vote && cfg.refresh_hz != 0 ? desired : 1e9 / O;
         bool want;
         const bool hard_off = s->result.load() < 0 || !s->D || now - s->last_t_app > 250000000LL;
         if (hard_off) want = false;
         else if (cfg.min_source_fps && src < cfg.min_source_fps) want = false;
         else if (cfg.passthrough_above) want = s->fg_mode ? src < out * 0.97 : src < out * 0.9;
         else want = src < out * 0.995;
-        if (cfg.mode == FG_MODE_MULTIPLIER && s->D && now - s->last_t_app <= 250000000LL) want = s->result.load() >= 0;
         if (!cfg.interp) want = false;  // interpolation off: HDR / lighting still apply to every real frame
         // HDR is independent of generation: switched on once and kept for the swapchain's
         // life; while nothing is generated every real frame passes the conversion alone
@@ -2508,8 +2545,11 @@ void pacer_main(FgSwapchain *s) {
             s->lag = 0;
             T = 0;
             LOGI("fg: %s (src %.1f fps -> out %.1f fps)", want ? "generating" : "passthrough", src, out);
-            if (want) vote_frame_rate(s);
+            s->static_run = 0;
         }
+        const bool saving = fg_power_saving(s->fg_mode, s->static_run);
+        vote_frame_rate(s, saving ? 0 : desired, now);
+        update_npu_power(s, fg_npu_profile(cfg.npu_perf, s->thermal, saving || !s->npu_on));
         s->st.state = s->fg_mode ? 2 : 1;
 
         if (!s->fg_mode) {
@@ -2582,7 +2622,8 @@ void pacer_main(FgSwapchain *s) {
                 if (&fr == b) break;
                 if (!fr.presented) older_pending = true;
             }
-            if (!older_pending && !cfg.hdr && !lit && pair_static(s, *b)) {
+            const bool still = pair_static(s, *b);
+            if (!older_pending && !cfg.hdr && !lit && still) {
                 // nothing moves: show the real frame when its time comes, render nothing between
                 if (alpha >= 0.97f && !b->presented) {
                     present_real(s, *b, T);
@@ -2660,18 +2701,19 @@ void pacer_main(FgSwapchain *s) {
 } // namespace
 
 // ------------------------------------------------------------------ public API
-void fg_adjust_swapchain_info(DeviceData *dd, VkSwapchainCreateInfoKHR *ci) {
+bool fg_adjust_swapchain_info(DeviceData *dd, VkSwapchainCreateInfoKHR *ci) {
     VkSurfaceCapabilitiesKHR caps{};
-    if (dd->inst->fn.GetPhysicalDeviceSurfaceCapabilitiesKHR &&
-        dd->inst->fn.GetPhysicalDeviceSurfaceCapabilitiesKHR(dd->phys, ci->surface, &caps) == VK_SUCCESS) {
-        if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ci->imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        ci->imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        uint32_t want = ci->minImageCount + (uint32_t)g_cfg.extra_images;
-        if (caps.maxImageCount && want > caps.maxImageCount) want = caps.maxImageCount;
-        if (want > ci->minImageCount) ci->minImageCount = want;
-    } else {
-        ci->imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    }
+    if (!dd->inst->fn.GetPhysicalDeviceSurfaceCapabilitiesKHR ||
+        dd->inst->fn.GetPhysicalDeviceSurfaceCapabilitiesKHR(dd->phys, ci->surface, &caps) != VK_SUCCESS)
+        return false;
+    const VkImageUsageFlags required = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    const bool usable = (caps.supportedUsageFlags & required) == required && ci->imageArrayLayers == 1 &&
+                        !(ci->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR);
+    ci->minImageCount = fg_image_count(ci->minImageCount, caps.minImageCount, caps.maxImageCount,
+                                       usable ? g_cfg.extra_images : 0);
+    // 最低枚数しか使えない場合、履歴の保持で次の取得を塞がないよう補間しない。
+    if (!usable || ci->minImageCount <= caps.minImageCount) return false;
+    ci->imageUsage |= required;
     // VK_EXT_swapchain_maintenance1: the app may list the present modes it will switch between;
     // forcing a mode outside that list is invalid (some drivers crash on it)
     bool fifo_allowed = true;
@@ -2684,6 +2726,7 @@ void fg_adjust_swapchain_info(DeviceData *dd, VkSwapchainCreateInfoKHR *ci) {
             LOGI("fg: app lists %u present modes%s", pm->presentModeCount, fifo_allowed ? "" : " (no FIFO: not forced)");
         }
     if (g_cfg.force_fifo && fifo_allowed) ci->presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    return true;
 }
 
 FgSwapchain *fg_swapchain_create(DeviceData *dd, VkSwapchainKHR sc, const VkSwapchainCreateInfoKHR *ci,
@@ -2712,7 +2755,9 @@ FgSwapchain *fg_swapchain_create(DeviceData *dd, VkSwapchainKHR sc, const VkSwap
         VkRefreshCycleDurationGOOGLE rc{};
         if (dd->fn.GetRefreshCycleDurationGOOGLE(dd->device, sc, &rc) == VK_SUCCESS) s->refresh = (int64_t)rc.refreshDuration;
     }
-    vote_frame_rate(s);
+    // 上限情報のない旧設定は対象 Galaxy の 120 Hz を初期値とする。
+    s->panel_max = s->cfg.panel_max_hz > 0 ? s->cfg.panel_max_hz : 120;
+    if (s->refresh > 0) s->panel_max = std::max(s->panel_max, (int)std::lround(1e9 / s->refresh));
     if (s->cfg.data_dir[0]) s->stats_path = std::string(s->cfg.data_dir) + "/cache/kamifg_stats";
     s->npu_on = s->cfg.engine != FG_ENGINE_GPU;
     if (s->npu_on) {
@@ -2720,7 +2765,7 @@ FgSwapchain *fg_swapchain_create(DeviceData *dd, VkSwapchainKHR sc, const VkSwap
         // (test/npu/sceneval.c); the larger variants output near-zero flow for this input
         int model = 1;
         std::string cache = s->cfg.data_dir[0] ? std::string(s->cfg.data_dir) + "/cache" : std::string();
-        s->npu = NpuFlow::get(model, s->cfg.npu_perf, cache.c_str());
+        s->npu = NpuFlow::get(model, FG_NPU_EFFICIENT, cache.c_str());
         s->npu_thread = std::thread(npu_worker, s);
     }
     s->ok = true;
@@ -2755,6 +2800,8 @@ void fg_swapchain_destroy(FgSwapchain *s) {
     s->in_cv.notify_all();
     s->npu_cv.notify_all();
     if (s->pacer.joinable()) s->pacer.join();
+    vote_frame_rate(s, 0, now_ns(), true);
+    update_npu_power(s, -1);
     if (s->npu_thread.joinable()) s->npu_thread.join();
     s->light_cv.notify_all();
     if (s->light_thread.joinable()) s->light_thread.join();

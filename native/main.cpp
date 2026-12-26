@@ -72,12 +72,11 @@ public:
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
-        // Right after boot the zygisk daemon may still be starting its companion: retry a few
-        // times instead of silently skipping the first launched game.
+        // 起動直後のコンパニオンを待つ場合も、待機は合計 60 ms に制限する。
         bool got = false;
         int tries = 0, last_fd = -1;
-        for (; tries < 5 && !got; tries++) {
-            if (tries) usleep(60000 * tries);
+        for (; tries < 3 && !got; tries++) {
+            if (tries) usleep(20000 * tries);
             int s = api->connectCompanion();
             last_fd = s;
             if (s < 0) continue;

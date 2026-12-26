@@ -11,8 +11,10 @@
 #include <stdint.h>
 
 #define KAMIFG_DATA_DIR "/data/adb/kamifg"
-#define KAMIFG_LIB_DIR "/data/local/tmp/kamifg/lib"
-#define KAMIFG_MODEL_DIR "/data/local/tmp/kamifg/models"
+#define KAMIFG_LIB_DIR KAMIFG_DATA_DIR "/runtime/lib"
+#define KAMIFG_MODEL_DIR KAMIFG_DATA_DIR "/runtime/models"
+#define KAMIFG_LEGACY_LIB_DIR "/data/local/tmp/kamifg/lib"
+#define KAMIFG_LEGACY_MODEL_DIR "/data/local/tmp/kamifg/models"
 #define KAMIFG_MAGIC 0x4B464731u  // "KFG1"
 
 enum FgEngine : int32_t {
@@ -53,6 +55,8 @@ struct FgConfig {
     int32_t scene_cut;         // detect cuts and do not blend across them
     int32_t passthrough_above; // stop generating when source fps >= target
     int32_t min_source_fps;    // below this, do not generate (stutter guard), 0 = off
+    int32_t panel_max_hz;      // 管理アプリで取得したパネル上限。旧設定では 0
+    int32_t refresh_hz;        // -1 は自動、0 はシステム任せ、正数は明示固定
     int32_t frame_rate_vote;   // ANativeWindow_setFrameRate(target)
     int32_t display_timing;    // use VK_GOOGLE_display_timing when present
     int32_t latency_margin_us; // extra pacing margin
@@ -110,6 +114,7 @@ static inline void fg_config_defaults(FgConfig *c) {
     c->scene_cut = 1;
     c->passthrough_above = 1;
     c->min_source_fps = 12;
+    c->refresh_hz = -1;
     c->frame_rate_vote = 1;
     c->display_timing = 1;
     c->latency_margin_us = 1500;

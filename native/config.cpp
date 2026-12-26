@@ -44,6 +44,8 @@ void apply(FgConfig *c, const char *k, const char *v) {
     else if (!strcmp(k, "scene_cut")) c->scene_cut = parse_bool(v);
     else if (!strcmp(k, "passthrough_above")) c->passthrough_above = parse_bool(v);
     else if (!strcmp(k, "min_source_fps")) c->min_source_fps = clampi((int)n, 0, 120);
+    else if (!strcmp(k, "panel_max_hz") && n >= 30 && n <= 480) c->panel_max_hz = (int)n;
+    else if (!strcmp(k, "refresh_hz")) c->refresh_hz = clampi((int)n, -1, 240);
     else if (!strcmp(k, "frame_rate_vote")) c->frame_rate_vote = parse_bool(v);
     else if (!strcmp(k, "display_timing")) c->display_timing = parse_bool(v);
     else if (!strcmp(k, "latency_margin_us")) c->latency_margin_us = clampi((int)n, 0, 20000);
@@ -147,26 +149,17 @@ void fg_config_parse(FgConfig *c, const char *text, size_t len) {
 bool fg_config_load_for(FgConfig *c, const char *pkg) {
     fg_config_defaults(c);
     if (!valid_pkg(pkg)) return false;
-    static char buf[16384];
-    size_t len = 0;
-    if (read_file(KAMIFG_DATA_DIR "/global.conf", buf, sizeof(buf), &len)) {
-        int targeted = c->targeted;
-        fg_config_parse(c, buf, len);
-        c->targeted = targeted;  // "enabled" in global.conf means the master switch, see below
-    }
-    bool master = true;
-    if (read_file(KAMIFG_DATA_DIR "/global.conf", buf, sizeof(buf), &len)) {
-        FgConfig g;
-        fg_config_defaults(&g);
-        g.targeted = 1;
-        fg_config_parse(&g, buf, len);
-        master = g.targeted != 0;
-    }
-    char path[256];
+    // 非対象プロセスではグローバル設定の読込も解析も不要。
+    char path[256], app[16384], global[16384];
+    size_t app_len = 0, global_len = 0;
     snprintf(path, sizeof(path), KAMIFG_DATA_DIR "/apps/%s.conf", pkg);
-    if (!read_file(path, buf, sizeof(buf), &len)) return false;
-    c->targeted = 1;  // a per-app file exists: enabled unless it says enabled=0
-    fg_config_parse(c, buf, len);
+    if (!read_file(path, app, sizeof(app), &app_len)) return false;
+    c->targeted = 1;
+    if (read_file(KAMIFG_DATA_DIR "/global.conf", global, sizeof(global), &global_len))
+        fg_config_parse(c, global, global_len);
+    bool master = c->targeted != 0;
+    c->targeted = 0;
+    fg_config_parse(c, app, app_len);
     if (!master) c->targeted = 0;
     snprintf(c->package, sizeof(c->package), "%s", pkg);
     return c->targeted != 0;

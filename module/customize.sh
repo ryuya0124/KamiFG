@@ -19,7 +19,8 @@ if [ ! -f /data/adb/kamifg/global.conf ]; then
   cp -f "$MODPATH/global.conf.default" /data/adb/kamifg/global.conf
 fi
 chown -R 0:0 /data/adb/kamifg
-chmod 0755 /data/adb/kamifg /data/adb/kamifg/apps
+chmod 0711 /data/adb/kamifg
+chmod 0700 /data/adb/kamifg/apps
 chmod 0644 /data/adb/kamifg/global.conf
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644

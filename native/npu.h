@@ -68,6 +68,7 @@ private:
     NpuInfo info_;
     std::mutex run_mu_;
     Impl *impl_ = nullptr;
+    int active_perf_ = -1;  // run_mu_ で保護し、正常に適用された値だけを記録する。
 
     std::mutex cal_mu_;
     std::atomic<bool> calibrated_{false}, trusted_{false};

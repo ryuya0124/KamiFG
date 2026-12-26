@@ -1,6 +1,6 @@
 id=kamifg
-name=KamiFG (GPU+NPU frame generation)
-version=v1.7.0
-versionCode=170
-author=Rakkashin
-description=Any-fps -> target-fps frame generation for Vulkan and OpenGL ES games. GPU motion search + NPU learned flow, per-pixel candidate selection, display-timed pacing. Configure in the KamiFG app.
+name=KamiFG Galaxy Edition (GPU+NPU Frame Generation)
+version=v1.8.0-galaxy.1
+versionCode=180
+author=Rakkashin / Galaxy Fork by ryuya0124
+description=Galaxy LTPO/ARR 対応の Vulkan・OpenGL ES フレーム補間。GameManager 連携とゲーム別の Hz 投票、静止時・発熱時の NPU 省電力制御。KamiFG アプリで設定できます。

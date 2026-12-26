@@ -412,17 +412,20 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateSwapchainKHR(VkDevice dev, const VkSwapc
         if (old) fg_swapchain_destroy(old);
     }
     VkSwapchainCreateInfoKHR mod = *ci;
-    fg_adjust_swapchain_info(dd, &mod);
+    bool eligible = fg_adjust_swapchain_info(dd, &mod);
     VkResult r = dd->fn.CreateSwapchainKHR(dev, &mod, a, out);
-    bool modified = true;
     if (r != VK_SUCCESS) {
+        // 同一条件での再試行や、退役済みスワップチェーンの再利用を避ける。
+        if (!eligible || ci->oldSwapchain || mod.minImageCount < ci->minImageCount ||
+            (mod.minImageCount == ci->minImageCount && mod.imageUsage == ci->imageUsage &&
+             mod.presentMode == ci->presentMode)) return r;
         LOGW("vk: modified swapchain failed (%d), retrying unmodified", r);
         r = dd->fn.CreateSwapchainKHR(dev, ci, a, out);
-        modified = false;
+        eligible = false;
         if (r != VK_SUCCESS) return r;
     }
     FgSwapchain *fs = nullptr;
-    if (modified) {
+    if (eligible) {
         ANativeWindow *win = kfg_window_of_surface(ci->surface);
         const char *src = "hooked surface";
         if (!win && (win = window_from_loader_surface(ci->surface))) {

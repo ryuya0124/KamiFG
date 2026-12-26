@@ -1,9 +1,8 @@
 package io.kamifg.app
 
 /**
- * Mirror of native/config.h. Files live in /data/adb/kamifg (root only):
- *   global.conf          defaults + master switch ("enabled")
- *   apps/<package>.conf  per-app settings (file present => app is a target)
+ * native/config.h と対応する設定。保存先はルート権限で管理する /data/adb/kamifg。
+ * global.conf で既定値と全体の有効状態を、apps/<package>.conf で対象アプリごとの設定を指定する。
  */
 data class Conf(
     val enabled: Boolean = true,
@@ -21,35 +20,36 @@ data class Conf(
     val displayTiming: Boolean = true,
     val latencyMarginUs: Int = 1500,
     val npuPerf: NpuPerf = NpuPerf.BALANCED,
-    val npuAuto: Boolean = true,  // automatic NPU/GPU choice (trust check + confidence gate)
-    val stableSelect: Boolean = false,  // choose motion once per real pair (less shimmer)
-    val elastic: Boolean = true,  // ease out of source hitches instead of skipping ahead
+    val npuAuto: Boolean = true,  // 動き推定の精度と信頼度に応じて NPU と GPU を切り替える。
+    val stableSelect: Boolean = false,  // 実フレームの組ごとに一度だけ動きを選び、ちらつきを抑える。
+    val elastic: Boolean = true,  // 元映像の遅れを徐々に吸収し、急なコマ飛びを抑える。
     val npuModel: Int = 0,
     val forceFifo: Boolean = true,
     val extraImages: Int = 3,
     val stats: Boolean = true,
     val debugLog: Boolean = false,
-    val hdr: Boolean = false,  // SDR -> HDR (HLG) output while this app runs
-    val hdrPeak: Int = 1000,   // highlight peak (nits)
-    val hdrWhite: Int = 250,   // SDR white level (nits)
-    val hdrPanel: Int = 1000,  // panel peak luminance (nits), measured by the app
-    val hdrTf: String = "hlg", // hlg / pq: picked from the panel's HDR types
-    val hdrBoost: Int = 100,   // highlight stretch toward the peak, %
-    val hdrGamma: Int = 220,   // SDR decode gamma x100, 0 = sRGB curve
+    val hdr: Boolean = false,  // アプリ実行中の SDR から HDR への変換
+    val hdrPeak: Int = 1000,   // ハイライトのピーク輝度（ニト）
+    val hdrWhite: Int = 250,   // SDR の白レベル（ニト）
+    val hdrPanel: Int = 1000,  // アプリが取得したパネルのピーク輝度（ニト）
+    val hdrTf: String = "hlg", // パネルの HDR 対応形式から HLG または PQ を選ぶ。
+    val hdrBoost: Int = 100,   // ピーク輝度に向けてハイライトを伸ばす割合（%）
+    val hdrGamma: Int = 220,   // SDR 復号ガンマの 100 倍。0 は sRGB 曲線を使う。
     val hdrContrast: Int = 100,
     val hdrSat: Int = 100,
-    val refreshHz: Int = -1,
-    val interp: Boolean = true,
-    val lightAoS: Int = 60,         // strengths, % (0..200)
+    val refreshHz: Int = -1,  // -1 は自動、0 はシステム任せ、正数はパネル固定
+    val panelMaxHz: Int = 0,
+    val interp: Boolean = true,  // 無効時は HDR と照明だけを適用する。
+    val lightAoS: Int = 60,         // 各効果の強さ（0〜200%）
     val lightReflS: Int = 55,
     val lightBloomS: Int = 35,
     val lightRaysS: Int = 100,
-    val lightBounceS: Int = 70,     // light where it lands and bounced off walls / floors (with shadows)      // frame interpolation (off: HDR / lighting only)
-    val light: Boolean = false,      // experimental lighting from NPU depth (master switch)
-    val lightAo: Boolean = true,     // contact shadows (ambient occlusion)
-    val lightRefl: Boolean = true,   // reflections on smooth ground
-    val lightBloom: Boolean = true,  // glow around strong highlights
-    val lightRays: Boolean = true,   // god rays  // -1 lock to the FG target, 0 system, N lock the panel to N Hz
+    val lightBounceS: Int = 70,     // 影を考慮した壁や床からの間接光
+    val light: Boolean = false,      // NPU の深度推定を使う実験的な照明機能の一括切り替え
+    val lightAo: Boolean = true,     // 接触影（環境遮蔽）
+    val lightRefl: Boolean = true,   // 滑らかな面の反射
+    val lightBloom: Boolean = true,  // 強い光の周囲のにじみ
+    val lightRays: Boolean = true,
 ) {
     enum class Engine(val key: String) { GPU("gpu"), NPU("npu"), HYBRID("hybrid") }
     enum class Mode(val key: String) { TARGET("target"), MULTIPLIER("multiplier"), AUTO("auto") }
@@ -81,6 +81,7 @@ data class Conf(
         append("extra_images=").append(extraImages).append('\n')
         append("stats=").append(b(stats)).append('\n')
         append("debug_log=").append(b(debugLog)).append('\n')
+        if (panelMaxHz > 0) append("panel_max_hz=").append(panelMaxHz).append('\n')
         append("refresh_hz=").append(refreshHz).append('\n')
         append("hdr=").append(b(hdr)).append('\n')
         append("hdr_peak=").append(hdrPeak).append('\n')
@@ -161,6 +162,7 @@ data class Conf(
                     "light_refl_on" -> c.copy(lightRefl = bool)
                     "light_bloom_on" -> c.copy(lightBloom = bool)
                     "light_rays_on" -> c.copy(lightRays = bool)
+                    "panel_max_hz" -> c.copy(panelMaxHz = n?.takeIf { it in 30..480 } ?: c.panelMaxHz)
                     "refresh_hz" -> c.copy(refreshHz = (n ?: c.refreshHz).coerceIn(-1, 240))
                     else -> c
                 }
@@ -170,10 +172,19 @@ data class Conf(
     }
 }
 
-/** One-tap presets. */
+/** タップで適用できるプリセット。 */
 data class Preset(val id: String, val ja: String, val en: String, val apply: (Conf, Int) -> Conf)
 
 val PRESETS = listOf(
+    Preset("galaxy120", "Galaxy LTPO 120（ARR 省電力）", "Galaxy LTPO 120 (ARR power saving)") { c, _ ->
+        c.copy(mode = Conf.Mode.TARGET, targetFps = 120, engine = Conf.Engine.HYBRID, quality = Conf.Quality.QUALITY,
+            npuPerf = Conf.NpuPerf.BALANCED, refreshHz = -1, hudProtect = true, sceneCut = true,
+            frameRateVote = true, displayTiming = true, interp = true)
+    },
+    Preset("m08_gpu120", "arrows M08 / GPU 120（省電力）", "arrows M08 / GPU 120 (power saving)") { c, _ ->
+        c.copy(mode = Conf.Mode.TARGET, targetFps = 120, engine = Conf.Engine.GPU, quality = Conf.Quality.QUALITY,
+            refreshHz = -1, hudProtect = true, sceneCut = true, frameRateVote = true, displayTiming = true, interp = true)
+    },
     Preset("god", "神 (最高クオリティ・画面最大Hz)", "God (best quality, max Hz)") { c, maxHz ->
         c.copy(mode = Conf.Mode.TARGET, targetFps = maxHz, engine = Conf.Engine.HYBRID, quality = Conf.Quality.ULTRA,
             npuPerf = Conf.NpuPerf.BALANCED, hudProtect = true, sceneCut = true, maxGen = 5)
@@ -202,10 +213,10 @@ object Store {
 
     fun global(): Conf = Root.out("cat $DIR/global.conf 2>/dev/null")?.let { Conf.parse(it) } ?: Conf()
 
-    fun saveGlobal(c: Conf) = Root.run("mkdir -p $APPS && chmod 0755 $DIR $APPS").ok &&
-        Root.writeFile("$DIR/global.conf", c.serialize("KamiFG global defaults"))
+    fun saveGlobal(c: Conf) = Root.run("mkdir -p $APPS && chmod 0711 $DIR && chmod 0700 $APPS").ok &&
+        Root.writeFile("$DIR/global.conf", c.serialize("KamiFG 全体設定"))
 
-    /** package -> conf for every configured app (merged over global). */
+    /** 全体設定にアプリ別の設定を重ね、パッケージ名ごとに返す。 */
     fun apps(global: Conf): Map<String, Conf> {
         val out = Root.out("for f in $APPS/*.conf; do [ -f \"\$f\" ] || continue; echo \"@@\$f\"; cat \"\$f\"; done") ?: return emptyMap()
         val res = LinkedHashMap<String, Conf>()
@@ -224,8 +235,8 @@ object Store {
 
     fun saveApp(pkg: String, c: Conf): Boolean {
         require(pkg.matches(Regex("[A-Za-z0-9._]+")))
-        return Root.run("mkdir -p $APPS && chmod 0755 $DIR $APPS").ok &&
-            Root.writeFile("$APPS/$pkg.conf", c.serialize("KamiFG settings for $pkg"))
+        return Root.run("mkdir -p $APPS && chmod 0711 $DIR && chmod 0700 $APPS").ok &&
+            Root.writeFile("$APPS/$pkg.conf", c.serialize("KamiFG 個別設定 $pkg"))
     }
 
     fun deleteApp(pkg: String): Boolean {
@@ -233,11 +244,11 @@ object Store {
         return Root.run("rm -f $APPS/$pkg.conf").ok
     }
 
-    /** Live stats written by the hook inside the game: key=value lines. */
+    /** ゲーム内のフックが書き出した統計をキーと値の組として読み取る。 */
     fun stats(pkg: String, sh: RootShell? = null): Map<String, String>? {
         require(pkg.matches(Regex("[A-Za-z0-9._]+")))
-        // through init's mount namespace: a root shell started by an app inherits the app's
-        // namespace, where other apps' /data/data directories are hidden (app data isolation)
+        // アプリから起動したルートシェルでは、他のアプリのデータが隔離されている。
+        // 統計は init のマウント名前空間を通して読み取る。
         val cmd = "f=/proc/1/root/data/data/$pkg/cache/kamifg_stats; [ -f \$f ] || f=/data/data/$pkg/cache/kamifg_stats; " +
             "[ -f \$f ] && echo age=\$((\$(date +%s) - \$(stat -c %Y \$f))) && cat \$f"
         val t = (sh?.exec(cmd) ?: Root.out(cmd)) ?: return null

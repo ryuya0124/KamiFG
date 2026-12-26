@@ -1,9 +1,6 @@
-// NPU (Hexagon HTP) optical-flow runner on top of the bundled QAIRT runtime.
-//
-// The NPU computes a learned, occlusion-aware flow for each real frame pair at
-// tensor resolution; the GPU consumes it (see fg_engine.cpp). Everything here is
-// optional: until the NPU is ready and calibrated the GPU flow is used, so frames
-// never wait for the NPU.
+// QAIRT を使って Hexagon HTP 上でオプティカルフローを推定する。
+// 実フレームの組ごとに遮蔽を考慮した動きを求め、GPU に渡す（fg_engine.cpp）。
+// 初期化と較正が済むまでは GPU で動きを推定し、フレーム処理を待たせない。
 #include "npu.h"
 
 
@@ -17,6 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #include <thread>
 #include <time.h>
 #include <unistd.h>
@@ -31,11 +31,20 @@
 #include "System/QnnSystemContext.h"
 #include "System/QnnSystemDlc.h"
 #include "System/QnnSystemInterface.h"
-#include "config.h"
+#include "galaxy.h"
 extern FgConfig g_cfg;
 #include "log.h"
 
 namespace {
+
+// 同一世代の Stub と Skel を混ぜないよう、ディレクトリ単位で配置先を選ぶ。
+const char *runtime_dir(const char *primary, const char *legacy) {
+    return access(primary, R_OK | X_OK) == 0 ? primary : legacy;
+}
+
+std::string model_path_for(const char *name) {
+    return std::string(runtime_dir(KAMIFG_MODEL_DIR, KAMIFG_LEGACY_MODEL_DIR)) + "/" + name;
+}
 
 double now_ms() {
     timespec ts;
@@ -104,8 +113,8 @@ uint64_t fnv1a(const uint8_t *p, size_t n) {
     return h ^ n;
 }
 
-// Deep copy of a tensor description (names/dims point into QNN-owned memory that
-// may be released together with the DLC/system-context handle).
+// 名前や次元配列は DLC やシステムコンテキストと一緒に解放される場合があるため、
+// QNN が所有するテンソルの記述を参照先ごと複製する。
 struct TensorDesc {
     Qnn_Tensor_t t = QNN_TENSOR_INIT;
     std::vector<uint32_t> dims;
@@ -125,10 +134,10 @@ struct TensorDesc {
     }
 };
 
-} // namespace
+} // 無名名前空間の終端
 
-// Resolves a symbol exported by the dynamic linker itself (not reachable via dlsym from
-// an app namespace) by reading linker64's ELF dynamic symbol table from disk.
+// アプリの名前空間から dlsym で参照できないリンカーのシンボルは、
+// ディスク上の linker64 の ELF 動的シンボル表から解決する。
 static void *find_linker_symbol(const char *want) {
     FILE *mf = fopen("/proc/self/maps", "re");
     if (!mf) return nullptr;
@@ -151,7 +160,7 @@ static void *find_linker_symbol(const char *want) {
     auto *eh = (const Elf64_Ehdr *)f.data();
     if (eh->e_shoff + (size_t)eh->e_shnum * sizeof(Elf64_Shdr) > f.size()) return nullptr;
     auto *sh = (const Elf64_Shdr *)(f.data() + eh->e_shoff);
-    // load bias: mapping start minus the vaddr of the first PT_LOAD
+    // マッピング開始位置から最初の PT_LOAD の仮想アドレスを引いてロード時の差分を求める。
     auto *ph = (const Elf64_Phdr *)(f.data() + eh->e_phoff);
     unsigned long first_vaddr = 0;
     for (int i = 0; i < eh->e_phnum; i++)
@@ -176,34 +185,67 @@ static void *find_linker_symbol(const char *want) {
 
 struct NpuFlow::Impl {
     void *h_sys = nullptr, *h_htp = nullptr;
+    void *h_rpc = nullptr, *h_prepare = nullptr;
+    std::vector<void *> stubs;
+    std::string old_adsp;
+    bool changed_adsp = false, had_adsp = false;
     const QnnSystemInterface_t *sys = nullptr;
     const QnnInterface_t *qnn = nullptr;
-    Qnn_LogHandle_t log = nullptr, syslog = nullptr;
+    Qnn_LogHandle_t log = nullptr;
     Qnn_BackendHandle_t backend = nullptr;
     Qnn_DeviceHandle_t device = nullptr;
     Qnn_ContextHandle_t context = nullptr;
     Qnn_GraphHandle_t graph = nullptr;
-    TensorDesc in, in2, out;  // frames, GPU prior, flow
+    TensorDesc in, in2, out;  // 実フレーム、GPU の事前推定、補正後の動き
     uint32_t power_id = 0;
     bool have_power = false;
     QnnHtpDevice_PerfInfrastructure_t perf{};
     std::string graph_name;
-    // KDepthNet (experimental neural lighting): own context + graph on the same device
+    // 照明用の KDepthNet は同じデバイス上に専用のコンテキストとグラフを持つ。
     Qnn_ContextHandle_t dctx = nullptr;
     Qnn_GraphHandle_t dgraph = nullptr;
     TensorDesc din, dout;
+
+    void release_depth() {
+        if (dctx && qnn && qnn->QNN_INTERFACE_VER_NAME.contextFree)
+            qnn->QNN_INTERFACE_VER_NAME.contextFree(dctx, nullptr);
+        dctx = nullptr;
+        dgraph = nullptr;
+    }
+
+    // プロバイダーの関数テーブルが有効なうちに、依存関係の逆順で解放する。
+    ~Impl() {
+        release_depth();
+        if (qnn) {
+            const auto &q = qnn->QNN_INTERFACE_VER_NAME;
+            if (have_power && perf.destroyPowerConfigId) perf.destroyPowerConfigId(power_id);
+            if (context && q.contextFree) q.contextFree(context, nullptr);
+            if (device && q.deviceFree) q.deviceFree(device);
+            if (backend && q.backendFree) q.backendFree(backend);
+            if (log && q.logFree) q.logFree(log);
+        }
+        if (h_prepare) dlclose(h_prepare);
+        if (h_sys) dlclose(h_sys);
+        if (h_htp) dlclose(h_htp);
+        for (auto it = stubs.rbegin(); it != stubs.rend(); ++it) dlclose(*it);
+        if (h_rpc) dlclose(h_rpc);
+        if (changed_adsp) {
+            if (had_adsp) setenv("ADSP_LIBRARY_PATH", old_adsp.c_str(), 1);
+            else unsetenv("ADSP_LIBRARY_PATH");
+        }
+    }
 };
 
 
-// ------------------------------------------------------------------ KFlowNet graph
-// KFM1 file: "KFM1", u32 version, u32 W, u32 H, u32 nlayers, then per layer:
-// char name[8], u32 cout, u32 cin, u32 k, u32 stride, fp16 weights HWIO, fp16 bias.
+// KFlowNet のグラフ構築
+// KFM1 の先頭は識別子「KFM1」と、各 32 ビット符号なし整数の版、幅、高さ、層数。
+// 各層には名前（8 バイト）、出力・入力チャネル数、カーネル幅、ストライド（各 u32）、重み（fp16、HWIO 順）、バイアス（fp16）が続く。
 namespace {
 
 struct GraphBuilder {
     const QNN_INTERFACE_VER_TYPE &q;
     Qnn_GraphHandle_t g;
-    std::vector<std::unique_ptr<std::vector<uint32_t>>> dims;   // stable storage
+    std::vector<std::unique_ptr<std::vector<uint32_t>>> dims;   // 要素の参照先を固定する。
     std::vector<std::unique_ptr<std::string>> names;
     std::vector<std::unique_ptr<std::vector<uint8_t>>> blobs;
     int serial = 0;
@@ -317,14 +359,14 @@ struct KfmLayer {
     const uint16_t *w, *b;
 };
 
-} // namespace
+} // 無名名前空間の終端
 
 static bool build_kflow(NpuFlow::Impl *m, const std::vector<uint8_t> &kfm) {
     const auto &q = m->qnn->QNN_INTERFACE_VER_NAME;
     uint32_t hdr[4];
     memcpy(hdr, kfm.data() + 4, 16);
     const uint32_t W = hdr[1], H = hdr[2], nl = hdr[3];
-    if (hdr[0] != 2) {  // format 2: frames + GPU flow prior
+    if (hdr[0] != 2) {  // 形式 2 は実フレームと GPU の事前推定を入力する。
         LOGW("npu: KFM version %u unsupported", hdr[0]);
         return false;
     }
@@ -352,7 +394,7 @@ static bool build_kflow(NpuFlow::Impl *m, const std::vector<uint8_t> &kfm) {
         return L[0];
     };
 
-    // fp16 precision, aggressive finalize optimisation
+    // 半精度浮動小数点を使い、グラフ確定時の最適化を強める。
     QnnHtpGraph_CustomConfig_t prec{};
     prec.option = QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION;
     prec.precision = QNN_PRECISION_FLOAT16;
@@ -377,7 +419,7 @@ static bool build_kflow(NpuFlow::Impl *m, const std::vector<uint8_t> &kfm) {
     GraphBuilder gb{q, m->graph};
     Qnn_Tensor_t in = gb.tensor(QNN_TENSOR_TYPE_APP_WRITE, {1, H, W, 6});
     GraphBuilder::Act x{in, H, W, 6};
-    Qnn_Tensor_t pin = gb.tensor(QNN_TENSOR_TYPE_APP_WRITE, {1, H / 2, W / 2, 4});  // GPU flow prior
+    Qnn_Tensor_t pin = gb.tensor(QNN_TENSOR_TYPE_APP_WRITE, {1, H / 2, W / 2, 4});  // GPU による動きの事前推定
     GraphBuilder::Act prior{pin, H / 2, W / 2, 4};
     auto cv = [&](const GraphBuilder::Act &a, const char *n, bool relu = true) {
         KfmLayer &l = by(n);
@@ -392,7 +434,7 @@ static bool build_kflow(NpuFlow::Impl *m, const std::vector<uint8_t> &kfm) {
     Qnn_Tensor_t dp = gb.tensor(QNN_TENSOR_TYPE_NATIVE, {1, d1.h, d1.w, d1.c + 4});
     gb.node(QNN_OP_CONCAT, {gb.sparam_u32(QNN_OP_CONCAT_PARAM_AXIS, 3)}, {d1.t, prior.t}, {dp});
     auto r1 = cv(GraphBuilder::Act{dp, d1.h, d1.w, d1.c + 4}, "r1");
-    // head: flow (4, linear) + mask (1, sigmoid), concatenated -> output
+    // 動き（線形、4 チャネル）とマスク（シグモイド、1 チャネル）を結合して出力する。
     KfmLayer &h = by("head");
     std::vector<uint16_t> wf, wm;
     for (uint32_t ky = 0; ky < h.k; ky++)
@@ -404,7 +446,7 @@ static bool build_kflow(NpuFlow::Impl *m, const std::vector<uint8_t> &kfm) {
             }
     auto hd = gb.conv(r1, 4, h.k, 1, wf.data(), h.b, false);
     Qnn_Tensor_t fsum = gb.tensor(QNN_TENSOR_TYPE_NATIVE, {1, hd.h, hd.w, 4});
-    gb.node("ElementWiseAdd", {}, {hd.t, prior.t}, {fsum});  // flow = GPU prior + learned correction
+    gb.node("ElementWiseAdd", {}, {hd.t, prior.t}, {fsum});  // GPU の事前推定に学習済みの補正量を加える。
     GraphBuilder::Act hf{fsum, hd.h, hd.w, 4};
     auto hm = gb.conv(r1, 1, h.k, 1, wm.data(), h.b + 4, false);
     Qnn_Tensor_t ms = gb.tensor(QNN_TENSOR_TYPE_NATIVE, {1, hm.h, hm.w, 1});
@@ -418,7 +460,7 @@ static bool build_kflow(NpuFlow::Impl *m, const std::vector<uint8_t> &kfm) {
     return true;
 }
 
-// KDepthNet: KFM version 3, input [1,H,W,3] sRGB fp16 -> output [1,H/2,W/2,1] inverse depth
+// KDepthNet は KFM 形式 3。入力は sRGB の半精度 [1,H,W,3]、出力は逆深度 [1,H/2,W/2,1]。
 static bool build_kdepth(NpuFlow::Impl *m, const std::vector<uint8_t> &kfm) {
     const auto &q = m->qnn->QNN_INTERFACE_VER_NAME;
     uint32_t hdr[4];
@@ -442,7 +484,7 @@ static bool build_kdepth(NpuFlow::Impl *m, const std::vector<uint8_t> &kfm) {
         off += wb + bb;
         L.push_back(l);
     }
-    if (L.size() != 11 && L.size() != 12) return false;  // 12: v2 with the full-resolution stage d0
+    if (L.size() != 11 && L.size() != 12) return false;  // 入力解像度の d0 層を含む第 2 版は 12 層。
     auto by = [&](const char *n) -> KfmLayer & {
         for (auto &l : L)
             if (l.name == n) return l;
@@ -471,9 +513,9 @@ static bool build_kdepth(NpuFlow::Impl *m, const std::vector<uint8_t> &kfm) {
     auto d3 = cv(gb.up_cat(d4, e3), "d3");
     auto d2 = cv(gb.up_cat(d3, e2), "d2");
     auto d1 = cv(gb.up_cat(d2, e1), "d1");
-    if (L.size() == 12) d1 = cv(gb.up_cat(d1, x), "d0");  // v2: refine at the input resolution
+    if (L.size() == 12) d1 = cv(gb.up_cat(d1, x), "d0");  // 第 2 版では入力解像度で細部を補正する。
     auto hd = cv(d1, "head", false);
-    // the head output itself is the graph output: re-route through an identity-free reshape
+    // 最終層の出力を形状変更だけでグラフの出力につなぐ。
     Qnn_Tensor_t out = gb.tensor(QNN_TENSOR_TYPE_APP_READ, {1, hd.h, hd.w, 1});
     gb.node(QNN_OP_RESHAPE, {}, {hd.t}, {out});
     if (!gb.ok) return false;
@@ -487,7 +529,7 @@ bool NpuFlow::init_depth(const std::string &cache_dir) {
     const auto &q = m->qnn->QNN_INTERFACE_VER_NAME;
     const auto &s = m->sys->QNN_SYSTEM_INTERFACE_VER_NAME;
     std::vector<uint8_t> kfm;
-    if (!read_all(KAMIFG_MODEL_DIR "/kdepth_v1.kfm", kfm) || kfm.size() < 24 || memcmp(kfm.data(), "KFM1", 4)) {
+    if (!read_all(model_path_for("kdepth_v1.kfm").c_str(), kfm) || kfm.size() < 24 || memcmp(kfm.data(), "KFM1", 4)) {
         LOGI("npu: no depth model (neural lighting off)");
         return false;
     }
@@ -572,13 +614,14 @@ bool NpuFlow::run_depth(const void *in, void *out, float *ms) {
 static NpuFlow *g_npu = nullptr;
 static std::mutex g_npu_mu;
 
-// built only when a swapchain asks for neural lighting (once per process, background thread)
+// スワップチェーンが照明を要求した場合だけ、プロセスごとに一度バックグラウンドで構築する。
 void NpuFlow::request_depth() {
     if (!ready()) return;
     int expect = 0;
     if (!depth_state_.compare_exchange_strong(expect, 1)) return;
     std::thread([this] {
         bool ok = init_depth(cache_dir_);
+        if (!ok) impl_->release_depth();
         depth_ok_ = ok;
         depth_state_ = ok ? 2 : -1;
     }).detach();
@@ -599,30 +642,44 @@ void NpuFlow::init_thread(int model_choice, int perf, std::string cache_dir) {
     pthread_setname_np(pthread_self(), "kfg-npu-init");
     double t0 = now_ms();
     bool retry = false;
-    // KAMIFG_NPU_BUNDLED: test hook (device tools) to exercise the bundled-runtime path
+    // 端末テスト時に KAMIFG_NPU_BUNDLED で同梱版を指定できる。
     bool ok = init(model_choice, perf, cache_dir, getenv("KAMIFG_NPU_BUNDLED") != nullptr, &retry);
     if (!ok && retry) {
-        // some OEM builds ship a QNN that only works for their own system services (vivo:
-        // transport_config rejected); the bundled public runtime opens an unsigned app session
+        // 一部の端末は標準 QNN の利用をシステムサービスに限定しているため、同梱版で再試行する。
         LOGI("npu: device QNN refused this app, retrying with the bundled runtime");
         ok = init(model_choice, perf, cache_dir, true, nullptr);
     }
     cache_dir_ = cache_dir;
     state_ = ok ? 2 : -1;
     if (ok) LOGI("npu: ready %dx%d c%d->c%d in %.0f ms", info_.w, info_.h, info_.cin, info_.cout, now_ms() - t0);
-    else LOGW("npu: unavailable, GPU flow only");
 }
 
 bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir, bool bundled_only,
                    bool *retry_bundled) {
-    Impl *m = new Impl();
-    impl_ = m;
+    // プロセス初回の初期化で判定し、HTP が使えない場合はライブラリ探索も再試行もしない。
+#ifdef __ANDROID__
+    char manufacturer[PROP_VALUE_MAX] = {}, model[PROP_VALUE_MAX] = {}, board[PROP_VALUE_MAX] = {};
+    __system_property_get("ro.soc.manufacturer", manufacturer);
+    __system_property_get("ro.soc.model", model);
+    __system_property_get("ro.board.platform", board);
+    if (fg_is_non_qcom_soc(manufacturer, model, board) || access("/dev/fastrpc-cdsp", F_OK) != 0) {
+        LOGI("npu: HTP unavailable, GPU flow only");
+        return false;
+    }
+    const int generation = fg_htp_generation(model, board);
+#else
+    const int generation = 0;
+#endif
+    // 成功するまで impl_ に公開しない。途中で戻った場合や同梱版での再試行時も解放する。
+    auto pending = std::make_unique<Impl>();
+    Impl *m = pending.get();
+    const std::string lib = runtime_dir(KAMIFG_LIB_DIR, KAMIFG_LEGACY_LIB_DIR);
+    auto bundled = [&](const char *name, int flags = RTLD_GLOBAL) {
+        return dlopen((lib + "/" + name).c_str(), RTLD_NOW | flags);
+    };
 
-    // Library sourcing, most robust first:
-    //  1. the device's own QNN (vendor, version-matched with its HTP skel) loaded into the
-    //     "sphal" namespace, where its vendor dependencies (libcdsprpc, HIDL) resolve;
-    //  2. the device's QNN by soname from our namespace (public vendor libraries);
-    //  3. the bundled QAIRT runtime from KAMIFG_LIB_DIR.
+    // 端末内蔵の QNN を優先する。まずベンダーの依存関係を解決できる sphal 名前空間を使い、
+    // 次に公開ベンダーライブラリをアプリ側から探し、最後に同梱の QAIRT を試す。
     typedef void *(*get_ns_t)(const char *);
     get_ns_t get_ns = (get_ns_t)dlsym(RTLD_DEFAULT, "android_get_exported_namespace");
     void *sphal = get_ns ? get_ns("sphal") : nullptr;
@@ -633,9 +690,8 @@ bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir, boo
         ext.library_namespace = (android_namespace_t *)sphal;
         return android_dlopen_ext(name, RTLD_NOW | RTLD_LOCAL, &ext);
     };
-    // 0. bionic picks the namespace from the caller address: ask the linker to load the
-    //    device QNN "on behalf of" the Vulkan driver, which lives in the sphal namespace.
-    //    Works in any app process (game or ours) once the driver is loaded.
+    // bionic は呼び出し元のアドレスから名前空間を選ぶ。
+    // Vulkan ドライバーの読み込み後は、そのアドレスで端末の QNN を最初に探す。
     typedef void *(*loader_dlopen_t)(const char *, int, const android_dlextinfo *, const void *);
     loader_dlopen_t ldr = (loader_dlopen_t)dlsym(RTLD_DEFAULT, "__loader_android_dlopen_ext");
     if (!ldr) ldr = (loader_dlopen_t)find_linker_symbol("__loader_android_dlopen_ext");
@@ -673,34 +729,41 @@ bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir, boo
         source = "device (public)";
     }
     if (!m->h_htp) {
-        if (!dlopen("libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL) &&
-            !dlopen(KAMIFG_LIB_DIR "/libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL)) {
+        m->h_rpc = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
+        if (!m->h_rpc) m->h_rpc = bundled("libcdsprpc.so");
+        if (!m->h_rpc) {
             LOGW("npu: no device QNN and libcdsprpc not loadable: %s", dlerror());
             return false;
         }
-        static const char *stubs[] = {"libQnnHtpV81Stub.so", "libQnnHtpV79Stub.so", "libQnnHtpV75Stub.so",
-                                      "libQnnHtpV73Stub.so"};
-        for (const char *st : stubs) {
-            std::string p = std::string(KAMIFG_LIB_DIR "/") + st;
-            if (!dlopen(p.c_str(), RTLD_NOW | RTLD_GLOBAL)) LOGD("npu: stub %s: %s", st, dlerror());
+        // 既知の SoC は該当する世代だけをロードする。判別不能時は全世代に対応する。
+        for (int v : {81, 79, 75, 73}) {
+            if (generation && generation != v) continue;
+            std::string name = "libQnnHtpV" + std::to_string(v) + "Stub.so";
+            if (void *stub = bundled(name.c_str())) m->stubs.push_back(stub);
+            else LOGD("npu: stub %s: %s", name.c_str(), dlerror());
         }
-        m->h_htp = dlopen(KAMIFG_LIB_DIR "/libQnnHtp.so", RTLD_NOW | RTLD_GLOBAL);
+        LOGI("npu: bundled HTP generation=%d stubs=%zu path=%s", generation, m->stubs.size(), lib.c_str());
+        m->h_htp = bundled("libQnnHtp.so");
         source = "bundled";
     }
-    // the DLC/system API of the bundled libQnnSystem works with any 2.x backend
-    if (!m->h_sys) m->h_sys = dlopen(KAMIFG_LIB_DIR "/libQnnSystem.so", RTLD_NOW | RTLD_LOCAL);
+    // 同梱の libQnnSystem の DLC とシステム用 API は各 2.x バックエンドと互換性がある。
+    if (!m->h_sys) m->h_sys = bundled("libQnnSystem.so", RTLD_LOCAL);
     if (!m->h_sys || !m->h_htp) {
         LOGW("npu: dlopen failed: %s", dlerror());
         return false;
     }
     LOGI("npu: QNN runtime: %s", source);
-    // fastrpc's apps-side listener finds the DSP skel through ADSP_LIBRARY_PATH: the skel
-    // must come from the same QNN release as the stub, so search that release first.
+    // FastRPC は ADSP_LIBRARY_PATH から DSP 用の Skel を探す。
+    // Stub と同じリリースの Skel が必要なので、その場所を先に調べる。
     {
         const char *dev = "/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/odm/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp";
-        std::string adsp = !strcmp(source, "bundled") ? std::string(KAMIFG_LIB_DIR) + ";" + dev
-                                                      : std::string(dev) + ";" + KAMIFG_LIB_DIR;
-        setenv("ADSP_LIBRARY_PATH", adsp.c_str(), 1);
+        std::string adsp = !strcmp(source, "bundled") ? lib + ";" + dev
+                                                      : std::string(dev) + ";" + lib;
+        if (const char *old = getenv("ADSP_LIBRARY_PATH")) {
+            m->had_adsp = true;
+            m->old_adsp = old;
+        }
+        m->changed_adsp = setenv("ADSP_LIBRARY_PATH", adsp.c_str(), 1) == 0;
     }
     auto getSys = (Qnn_ErrorHandle_t(*)(const QnnSystemInterface_t ***, uint32_t *))dlsym(
         m->h_sys, "QnnSystemInterface_getProviders");
@@ -717,8 +780,7 @@ bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir, boo
     const QnnInterface_t **qp = nullptr;
     uint32_t qn = 0;
     if (getQnn(&qp, &qn) != QNN_SUCCESS || !qn) return false;
-    // same major: older minors are prefixes of the interface struct and every entry
-    // point used here exists since 2.0
+    // 同じメジャー版では構造体の先頭に互換性があり、ここで使う関数はすべて 2.0 から存在する。
     for (uint32_t i = 0; i < qn; i++)
         if (qp[i]->apiVersion.coreApiVersion.major == QNN_API_VERSION_MAJOR &&
             (!m->qnn || qp[i]->apiVersion.coreApiVersion.minor > m->qnn->apiVersion.coreApiVersion.minor))
@@ -739,16 +801,12 @@ bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir, boo
     }
     if (q.deviceCreate && q.deviceCreate(m->log, nullptr, &m->device) != QNN_SUCCESS) {
         LOGW("npu: deviceCreate failed");
-        if (device_rt && retry_bundled) {
-            *retry_bundled = true;
-            if (q.backendFree) q.backendFree(m->backend);
-            m->backend = nullptr;
-        }
+        if (device_rt && retry_bundled) *retry_bundled = true;
         return false;
     }
 
-    // ---- model: KamiFG's own KFlowNet (models/kflow_v1.kfm), built as a QNN graph
-    std::string model_path = std::string(KAMIFG_MODEL_DIR "/kflow_v1.kfm");
+    // KamiFG 独自の KFlowNet を QNN グラフとして構築する。
+    std::string model_path = model_path_for("kflow_v1.kfm");
     std::vector<uint8_t> kfm;
     if (!read_all(model_path.c_str(), kfm) || kfm.size() < 24 || memcmp(kfm.data(), "KFM1", 4)) {
         LOGW("npu: model %s missing or invalid", model_path.c_str());
@@ -761,7 +819,7 @@ bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir, boo
                  (unsigned long long)fnv1a(kfm.data(), kfm.size()), m->qnn->apiVersion.backendApiVersion.major,
                  m->qnn->apiVersion.backendApiVersion.minor);
 
-    // ---- 1) cached context binary
+    // まず保存済みのコンテキストを読み込む。
     bool loaded = false;
     std::vector<uint8_t> bin;
     QnnSystemContext_Handle_t sysctx = nullptr;
@@ -783,7 +841,7 @@ bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir, boo
                 ng = bi->contextBinaryInfoV3.numGraphs;
             }
             if (ng >= 1 && graphs) {
-                const auto &g = graphs[0].graphInfoV1;  // V1 prefix is shared by V2/V3
+                const auto &g = graphs[0].graphInfoV1;  // 先頭部分は第 2 版・第 3 版でも共通。
                 if (g.numGraphInputs == 2 && g.numGraphOutputs == 1 &&
                     q.contextCreateFromBinary(m->backend, m->device, nullptr, bin.data(), bin.size(), &m->context,
                                               nullptr) == QNN_SUCCESS &&
@@ -808,9 +866,9 @@ bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir, boo
         }
     }
 
-    // ---- 2) build the graph from the weights, finalize on device (HtpPrepare), cache
+    // 保存済みのコンテキストが使えない場合は重みからグラフを構築し、端末上で確定して保存する。
     if (!loaded) {
-        if (source && !strcmp(source, "bundled") && !dlopen(KAMIFG_LIB_DIR "/libQnnHtpPrepare.so", RTLD_NOW | RTLD_GLOBAL))
+        if (!device_rt && !(m->h_prepare = bundled("libQnnHtpPrepare.so")))
             LOGW("npu: HtpPrepare: %s", dlerror());
         if (q.contextCreate(m->backend, m->device, nullptr, &m->context) != QNN_SUCCESS) return false;
         double tb = now_ms();
@@ -834,7 +892,7 @@ bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir, boo
         }
     }
 
-    // ---- io description: input [1,H,W,6] fp16, output [1,H/2,W/2,5] fp16 (NHWC)
+    // 入出力は半精度の NHWC 形式。入力は [1,H,W,6]、出力は [1,H/2,W/2,5]。
     const auto &iv = tv1(m->in.t), &ov = tv1(m->out.t);
     if (iv.rank != 4 || ov.rank != 4 || iv.dimensions[3] != 6 || ov.dimensions[3] != 5 ||
         iv.dataType != QNN_DATATYPE_FLOAT_16 || ov.dataType != QNN_DATATYPE_FLOAT_16) {
@@ -850,12 +908,12 @@ bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir, boo
     info_.in_bytes = tensor_elems(m->in.t) * 2;
     info_.prior_bytes = tensor_elems(m->in2.t) * 2;
     info_.out_bytes = tensor_elems(m->out.t) * 2;
-    // output: F(.5->0).xy, F(.5->1).xy in OUTPUT-tensor pixels, mask = weight of frame A
+    // 動きは中間時刻から各フレームへの変位を出力画素単位で表す。マスクはフレーム A の重み。
     layout_ = NpuLayout{};
     layout_.mask_ch = 4;
     LOGI("npu: KFlowNet in %dx%d -> out %dx%d", info_.w, info_.h, info_.ow, info_.oh);
 
-    // ---- power
+    // 電力制御の初期化
     QnnDevice_Infrastructure_t infra = nullptr;
     if (q.deviceGetInfrastructure && q.deviceGetInfrastructure(&infra) == QNN_SUCCESS && infra) {
         auto *hi = (QnnHtpDevice_Infrastructure_t *)infra;
@@ -865,11 +923,14 @@ bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir, boo
                 m->have_power = true;
         }
     }
+    impl_ = pending.release();
     set_perf(perf);
     return true;
 }
 
 void NpuFlow::set_perf(int perf) {
+    std::lock_guard<std::mutex> lk(run_mu_);
+    if (perf == active_perf_) return;
     Impl *m = impl_;
     if (!m || !m->have_power || !m->perf.setPowerConfig) return;
     QnnHtpPerfInfrastructure_PowerConfig_t dcvs{};
@@ -921,7 +982,22 @@ void NpuFlow::set_perf(int perf) {
         list[1] = &rpc_lat;
         list[2] = &rpc_poll;
     }
+    // バーストで有効にした RPC ポーリングは省電力へ移る際に明示的に止める。
+    if (perf != FG_NPU_BURST && active_perf_ == FG_NPU_BURST) {
+        rpc_poll.rpcPollingTimeConfig = 0;
+        list[2] = &rpc_poll;
+    }
+    if (perf == FG_NPU_EFFICIENT && active_perf_ > FG_NPU_EFFICIENT) {
+        rpc_lat.rpcControlLatencyConfig = 1000;
+        list[1] = &rpc_lat;
+    }
     Qnn_ErrorHandle_t rc = m->perf.setPowerConfig(m->power_id, list);
+    if (rc != QNN_SUCCESS && list[1]) {
+        // 付加的な RPC 設定を受け付けない実装でも、電圧とスリープ設定は反映する。
+        const QnnHtpPerfInfrastructure_PowerConfig_t *basic[] = {&dcvs, nullptr};
+        rc = m->perf.setPowerConfig(m->power_id, basic);
+    }
+    if (rc == QNN_SUCCESS) active_perf_ = perf;
     LOGI("npu: power profile %d rc=%llu", perf, (unsigned long long)rc);
 }
 
@@ -943,12 +1019,10 @@ bool NpuFlow::run(const void *in, const void *prior, void *out, float *ms) {
     return true;
 }
 
-// ------------------------------------------------------------------ trust check
-//
-// The decode is fixed (see init). What is checked at runtime is whether the learned
-// flow actually explains the motion of THIS game: warping A by F(.5->0) and B by
-// F(.5->1) must agree clearly better than assuming no motion. Otherwise the NPU is not
-// used (the GPU flow alone is better there) and no NPU power is spent.
+// 動き推定の信頼性を確認する。
+// 復号方法は初期化時に固定する。両フレームを中間時刻に合わせて変形し、
+// 動きなしと仮定した場合より明確に一致度が上がるかをゲームごとに確認する。
+// 改善しない場合は GPU の推定だけを使い、NPU の消費電力を抑える。
 namespace {
 
 inline float h2f_(uint16_t h) {
@@ -958,7 +1032,7 @@ inline float h2f_(uint16_t h) {
 }
 
 inline float luma_at(const uint8_t *in8, int w, int h, int frame, float x, float y) {
-    const uint16_t *in = (const uint16_t *)in8;  // fp16 NHWC [H][W][6]
+    const uint16_t *in = (const uint16_t *)in8;  // 半精度の NHWC 配列 [H][W][6]
     x = fminf(fmaxf(x, 0.f), (float)w - 1.001f);
     y = fminf(fmaxf(y, 0.f), (float)h - 1.001f);
     int x0 = (int)x, y0 = (int)y;
@@ -972,7 +1046,7 @@ inline float luma_at(const uint8_t *in8, int w, int h, int frame, float x, float
     return a * (1 - fy) + c * fy;
 }
 
-} // namespace
+} // 無名名前空間の終端
 
 static inline float h2f(uint16_t h) {
     _Float16 v;
@@ -986,8 +1060,7 @@ static int64_t mono_ns() {
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
-// A rejection is not final: the scene that was measured may not be representative (menu,
-// cut-scene, loading). The check runs again a few times during the session.
+// メニューや読み込み中の映像だけで判断しないよう、不採用でも同じセッション内で数回再評価する。
 void NpuFlow::maybe_recheck() {
     if (!calibrated_.load() || trusted_.load()) return;
     std::lock_guard<std::mutex> lk(cal_mu_);
@@ -1006,7 +1079,7 @@ void NpuFlow::calibrate(const uint8_t *in, const uint8_t *out) {
     if (calibrated_.load() || !ready()) return;
     std::lock_guard<std::mutex> lk(cal_mu_);
     if (!g_cfg.npu_auto || g_cfg.engine == FG_ENGINE_NPU) {
-        // automatic choice switched off, or the NPU-only engine chosen: always use the NPU
+        // 自動選択が無効な場合と NPU 専用モードでは常に NPU を使う。
         trusted_ = true;
         calibrated_ = true;
         LOGI("npu: %s -> NPU flow always active", g_cfg.npu_auto ? "NPU engine selected" : "automatic NPU/GPU choice off");
@@ -1032,7 +1105,7 @@ void NpuFlow::calibrate(const uint8_t *in, const uint8_t *out) {
     cal_seen_++;
     double zmean = zero / ns;
     if (zmean < 0.012) {
-        if (cal_seen_ > 600) {  // a mostly static game: trust by default, nothing to lose
+        if (cal_seen_ > 600) {  // ほぼ静止したゲームでは既定で推定結果を採用する。
             trusted_ = true;
             calibrated_ = true;
         }
@@ -1040,8 +1113,7 @@ void NpuFlow::calibrate(const uint8_t *in, const uint8_t *out) {
     }
     cal_err_[0] += err / ns;
     cal_zero_ += zmean;
-    // 16 moving pairs: six (the old count) were often all from a menu or a loading
-    // screen right after launch and rejected the NPU for the whole session
+    // 起動直後のメニューや読み込み画面だけで不採用になるのを避け、動きのある組を従来の 6 組から 16 組に増やす。
     if (++cal_pairs_ < 16) return;
     double ratio = cal_err_[0] / cal_zero_;
     trusted_ = ratio < 0.8;

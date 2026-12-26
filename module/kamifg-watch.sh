@@ -1,175 +1,351 @@
 #!/system/bin/sh
-# KamiFG per-app refresh-rate lock (root daemon, started by service.sh).
-#
-# apps/<pkg>.conf: refresh_hz=-1  lock to the frame-generation output rate (default)
-#                  refresh_hz=0   leave the display to the system
-#                  refresh_hz=N   lock the panel to N Hz while the app is in front
-# While locked, variable refresh is off (min = peak = N and the display mode is forced
-# through SurfaceFlinger); the previous state is restored when the app leaves.
+# ゲームが起動していない間は設定の変化とプロセスだけを確認する。
 D=/data/adb/kamifg
 SAVE=$D/.refresh_saved
-applied=""
-
-# one watcher only: two would undo each other's lock/restore
+GAME=$D/.game_saved
 PIDF=$D/.watch.pid
-if [ -f "$PIDF" ]; then
-    old_pid=$(cat "$PIDF" 2>/dev/null)
-    if [ -n "$old_pid" ] && [ "$old_pid" != "$$" ] && grep -q "${0##*/}" "/proc/$old_pid/cmdline" 2>/dev/null; then
-        exit 0
-    fi
-fi
-echo $$ > "$PIDF"
+LOGPID=$D/.logcat.pid
+LOGFILE=$D/log/kamifg.log
+HUD=io.kamifg.app/.OverlayService
+umask 077
 
-mode_for() {  # $1 = Hz -> display mode id at the current resolution
-    cur_w=$(dumpsys SurfaceFlinger 2>/dev/null | grep -m1 -o 'activeMode={id=[0-9]*, hwcId=[0-9]*, resolution=[0-9]*' | sed 's/.*resolution=//')
-    dumpsys display 2>/dev/null | grep -o 'DisplayMode{id=[0-9]*, width=[0-9]*, height=[0-9]*[^}]*peakRefreshRate=[0-9.]*' |
-        while read -r line; do
-            id=$(echo "$line" | sed 's/.*id=\([0-9]*\),.*/\1/')
-            w=$(echo "$line" | sed 's/.*width=\([0-9]*\),.*/\1/')
-            hz=$(echo "$line" | sed 's/.*peakRefreshRate=\([0-9]*\).*/\1/')
-            [ -n "$cur_w" ] && [ "$w" != "$cur_w" ] && continue
-            [ "$hz" = "$1" ] && { echo "$id"; break; }
-        done | head -n1
+valid_pkg() {
+    case "$1" in ''|*[!A-Za-z0-9._]*|.*) return 1 ;; esac
+}
+
+is_watcher() {
+    case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    [ "$1" != "$$" ] && [ -r "/proc/$1/cmdline" ] &&
+        tr '\000' '\n' < "/proc/$1/cmdline" | grep -qE '(^|/)kamifg-watch\.sh$'
+}
+
+# PID の再利用を考慮し、別のログ収集プロセスには触れない。
+is_logger() {
+    case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    [ -r "/proc/$1/cmdline" ] || return 1
+    case " $(tr '\000' ' ' < "/proc/$1/cmdline") " in
+        *"logcat -v threadtime -s kamifg:V -f $LOGFILE "*) return 0 ;;
+    esac
+    return 1
+}
+
+stop_logger() {
+    if [ -s "$LOGPID" ]; then
+        read -r logger < "$LOGPID"
+        if is_logger "$logger"; then
+            kill "$logger" 2>/dev/null
+            wait "$logger" 2>/dev/null
+        fi
+        rm -f "$LOGPID"
+    fi
+    logger=
+}
+
+stop_old_loggers() {
+    stop_logger
+    # 旧版の service.sh が PID を保存せずに起動した分も回収する。
+    for pid in $(pidof logcat 2>/dev/null); do
+        is_logger "$pid" && kill "$pid" 2>/dev/null
+    done
+}
+
+sync_logger() {
+    if [ "$debug" = 1 ]; then
+        [ -n "$logger" ] && kill -0 "$logger" 2>/dev/null && return
+        mkdir -p "$D/log" || return
+        logcat -v threadtime -s kamifg:V -f "$LOGFILE" -r 1024 -n 2 </dev/null >/dev/null 2>&1 &
+        logger=$!
+        echo "$logger" > "$LOGPID" || kill "$logger"
+    elif [ -n "$logger" ]; then
+        stop_logger
+    fi
+}
+
+# 現在の解像度が確認できない場合は、別の解像度への切り替えを避ける。
+mode_for() {
+    size=$(dumpsys SurfaceFlinger 2>/dev/null | grep -m1 'activeMode=' |
+        sed -nE 's/.*activeMode=[^}]*resolution=([0-9]+)[xX]([0-9]+).*/\1x\2/p')
+    [ -n "$size" ] || return 0
+    # 一度の取得で両方を照合する。supportedModes 内の候補は実モードが見つからない時だけ使う。
+    dumpsys display 2>/dev/null |
+        grep -oE '(DisplayMode)?\{id=[0-9]+,[^}]*\}|supportedModes[[:space:]:=]*\[|\]' | (
+        set -f
+        IFS=' ,'
+        supported= selected=
+        while IFS= read -r entry; do
+            case "$supported:$entry" in
+                *:supportedModes*) supported=1; continue ;;
+                *:']') supported=; continue ;;
+                *FLAG_ARR_RENDER_RATE*|*sfModeId=-1*) continue ;;
+                1:*) key=sfModeId ;;
+                :DisplayMode*) key=id ;;
+                *) continue ;;
+            esac
+            fields=${entry#*\{}
+            id= width= height= peak= fps=
+            for field in ${fields%?}; do
+                case "$field" in
+                    "$key"=*) id=${field#*=} ;;
+                    width=*) width=${field#*=} ;;
+                    height=*) height=${field#*=} ;;
+                    peakRefreshRate=*) peak=${field#*=} ;;
+                    fps=*) fps=${field#*=} ;;
+                esac
+            done
+            # ARR 仮想モードの -1 と、SF 側の対応が不明なモードを除外する。0 は有効。
+            case "$id" in ''|*[!0-9]*) continue ;; esac
+            [ "${width}x$height" = "$size" ] || continue
+            rate=${peak:-$fps}
+            case "$rate" in ''|.*|*.*.*|*[!0-9.]*) continue ;; esac
+            # 120.00001 と 119.999 はどちらも 120 Hz として照合する。
+            hz=${rate%%.*}
+            case "$rate" in *.[5-9]*) hz=$((hz + 1)) ;; esac
+            [ "$hz" = "$1" ] || continue
+            if [ "$key" = id ]; then selected=$id; break; fi
+            selected=${selected:-$id}
+        done
+        echo "$selected"
+    )
+}
+
+# 適応モードで下限と上限が一致するのは、旧版の固定が残った可能性が高い。
+normalize_min() {
+    [ "$min" != null ] && [ "$peak" != null ] || return 0
+    # 120 と 120.0 は同値だが、59.94 と 59.99 は別の値として扱う。
+    if [ "$(printf '%.6f' "$min")" = "$(printf '%.6f' "$peak")" ] &&
+       [ "$(settings get system refresh_rate_mode)" = 1 ]; then
+        min=null
+    fi
 }
 
 save_state() {
-    [ -f "$SAVE" ] && return
-    {
-        echo "min=$(settings get system min_refresh_rate)"
-        echo "peak=$(settings get system peak_refresh_rate)"
-    } > "$SAVE"
+    [ ! -e "$SAVE" ] || return 1
+    min=$(settings get system min_refresh_rate) || return 1
+    peak=$(settings get system peak_refresh_rate) || return 1
+    for rate in "$min" "$peak"; do
+        case "$rate" in null) ;; ''|*[!0-9.]*|*.*.*) return 1 ;; esac
+    done
+    normalize_min
+    # 端末設定を変更する前に必ず両方の値を確定させる。
+    printf 'min=%s\npeak=%s\n' "$min" "$peak" > "$SAVE.tmp" && mv -f "$SAVE.tmp" "$SAVE"
+}
+
+set_setting() {
+    if [ "$2" = null ]; then
+        settings delete system "$1" >/dev/null
+    else
+        settings put system "$1" "$2"
+    fi
 }
 
 restore_state() {
-    [ -f "$SAVE" ] || return
-    min=$(grep '^min=' "$SAVE" | cut -d= -f2)
-    peak=$(grep '^peak=' "$SAVE" | cut -d= -f2)
-    r_min="$min"; r_peak="$peak"; verify=6   # checked again over the next seconds
-    # release the forced display mode (an invalid id clears SurfaceFlinger's override):
-    # forcing the old mode again would keep variable refresh disabled
-    service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1
-    if [ -n "$min" ] && [ "$min" != "null" ]; then settings put system min_refresh_rate "$min"; else settings delete system min_refresh_rate; fi
-    if [ -n "$peak" ] && [ "$peak" != "null" ]; then
-        settings put system peak_refresh_rate 60     # nudge: makes the policy re-evaluate
-        settings put system peak_refresh_rate "$peak"
-    else
-        settings delete system peak_refresh_rate
-    fi
-    rm -f "$SAVE"
+    [ -f "$SAVE" ] || return 0
+    min=$(sed -n 's/^min=//p' "$SAVE")
+    peak=$(sed -n 's/^peak=//p' "$SAVE")
+    normalize_min
+    failed=0
+    service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1 || failed=1
+    set_setting min_refresh_rate "${min:-null}" || failed=1
+    set_setting peak_refresh_rate "${peak:-null}" || failed=1
+    # 起動途中などで失敗したら復元記録を残し、次の周期で再試行する。
+    [ "$failed" = 0 ] && rm -f "$SAVE"
 }
 
-apply() {  # $1 = Hz
-    save_state
-    locked_hz="$1"
-    settings put system min_refresh_rate "$1.0"
-    settings put system peak_refresh_rate "$1.0"
+apply() {
+    save_state || return 1
+    settings put system peak_refresh_rate "$1.0" &&
+        settings put system min_refresh_rate "$1.0" || return 1
     id=$(mode_for "$1")
-    [ -n "$id" ] && service call SurfaceFlinger 1035 i32 "$id" >/dev/null 2>&1
+    [ -z "$id" ] || service call SurfaceFlinger 1035 i32 "$id" >/dev/null 2>&1
 }
 
-# a lock left over by a crash/reboot is undone first
-restore_state
+apply_game() {
+    # GameManager は set でカスタムモードへ移るため、変更前のモードも保存する。
+    old_mode=$(cmd game list-modes "$1" 2>/dev/null | sed -nE 's/.*current mode: ([a-zA-Z]+),.*/\1/p' | tr A-Z a-z)
+    old_fps=$(cmd game list-configs "$1" 2>/dev/null | sed -nE 's/.*Game Mode: *4,[^]]*Fps: *([0-9]+).*/\1/p')
+    printf '%s %s %s\n' "$1" "${old_fps:-0}" "$old_mode" > "$GAME.tmp" && mv -f "$GAME.tmp" "$GAME" || return 1
+    # ゲームに分類されていないアプリなどで拒否された場合はウィンドウ投票だけを使う。
+    cmd game set --fps "$2" "$1" >/dev/null 2>&1 || rm -f "$GAME"
+}
 
-hud_pkg=""
-hud_tick=0
-while true; do
-    want=""
-    fg=""
-    if grep -q '^enabled=0' $D/global.conf 2>/dev/null; then master=0; else master=1; fi
-    # the focused app as the window manager sees it (a backgrounded game can keep
-    # oom_score_adj 0 on some ROMs / with game modes, which left the refresh lock on)
-    top=$(dumpsys window displays 2>/dev/null | grep -m1 'mFocusedApp=' | sed -n 's/.* u[0-9]* \([^/ ]*\)\/.*/\1/p')
-    for f in $D/apps/*.conf; do
-        [ -f "$f" ] || continue
-        pkg=${f##*/}; pkg=${pkg%.conf}
-        on=0
-        [ "$master" = 1 ] && grep -q '^enabled=1' "$f" && on=1
-        front=0
-        if [ -n "$top" ]; then
-            [ "$pkg" = "$top" ] && pidof "$pkg" >/dev/null 2>&1 && front=1
-        else  # window manager not readable from here: fall back to the process priority
-            # of the app process itself (a zygote child): games fork helper processes with the
-            # same name that keep oom_score_adj 0 after the game went to the background
-            zy=" $(pidof zygote64 zygote 2>/dev/null) "
-            for pid in $(pidof "$pkg" 2>/dev/null); do
-                pp=$(cut -d' ' -f4 /proc/$pid/stat 2>/dev/null)
-                case "$zy" in *" $pp "*) ;; *) continue ;; esac
-                [ "$(cat /proc/$pid/oom_score_adj 2>/dev/null)" = "0" ] && { front=1; break; }
-            done
-        fi
-        [ "$front" = 1 ] || continue
-        [ "$on" = 1 ] && fg="$pkg"
-        hz=$(grep -m1 '^refresh_hz=' "$f" | cut -d= -f2); [ -z "$hz" ] && hz=-1
-        if [ "$hz" = "-1" ]; then
-            hz=""
-            if [ "$on" = 1 ] && grep -q '^mode=target' "$f"; then   # auto/multiplier: the panel max is used anyway
-                hz=$(grep -m1 '^target_fps=' "$f" | cut -d= -f2)
-            fi
-        elif [ "$hz" = "0" ]; then
-            hz=""
-        fi
-        [ -n "$hz" ] && want="$pkg:$hz"
-        break
+restore_game() {
+    [ -f "$GAME" ] || return 0
+    read -r game_pkg game_fps game_mode < "$GAME"
+    valid_pkg "$game_pkg" || return 1
+    case "$game_fps" in ''|*[!0-9]*) game_fps=0 ;; esac
+    cmd game set --fps "$game_fps" "$game_pkg" >/dev/null 2>&1 || return 1
+    case "$game_mode" in
+        standard|battery|performance) cmd game mode "$game_mode" "$game_pkg" >/dev/null 2>&1 || return 1 ;;
+    esac
+    rm -f "$GAME"
+}
+
+release_all() {
+    applied=
+    restore_state
+    restore_game
+    [ ! -f "$SAVE" ] && [ ! -f "$GAME" ]
+}
+
+# 同じ秒内のアトミックな差し替えも検出する。内容の再読込は変更時だけ行う。
+read_conf() {
+    # 空白と行末コメントの扱いをネイティブ側に合わせる。
+    while IFS='= 	' read -r key value rest || [ -n "$key" ]; do
+        value=${value%%#*}
+        case "$key" in
+            enabled) enabled=$value ;;
+            refresh_hz) hz=$value ;;
+            target_fps) target=$value ;;
+            debug_log) verbose=$value ;;
+        esac
+    done < "$1"
+}
+
+update_config() {
+    stamp=$(stat -c '%n:%i:%y:%s' "$D/global.conf" "$D"/apps/*.conf 2>/dev/null)
+    [ "${signature-unset}" != "$stamp" ] || return 0
+    signature=$stamp
+    enabled=1 verbose=0 hz=-1 target=120
+    [ ! -f "$D/global.conf" ] || read_conf "$D/global.conf"
+    master=$enabled debug=$verbose default_hz=$hz default_target=$target
+    targets= packages=
+    [ "$master" = 1 ] || return 0
+    for file in "$D"/apps/*.conf; do
+        [ -f "$file" ] || continue
+        pkg=${file##*/}; pkg=${pkg%.conf}
+        valid_pkg "$pkg" || continue
+        enabled=0 verbose=0 hz=$default_hz target=$default_target
+        read_conf "$file"
+        [ "$enabled" = 1 ] || continue
+        [ "$verbose" = 1 ] && debug=1
+        case "$hz" in -1|0) ;; ''|*[!0-9]*|0*|????*) hz=0 ;; esac
+        case "$target" in ''|*[!0-9]*|0*|????*) target=120 ;; esac
+        [ "$hz" -le 240 ] || hz=0
+        [ "$target" -ge 30 ] && [ "$target" -le 240 ] || target=120
+        targets="$targets $pkg:$hz:$target"
+        packages="$packages $pkg"
     done
-    # a screen recorder (its dialog or floating controls) can take the focus while the game
-    # keeps rendering in front: the HUD stays while the game's frame statistics are fresh
-    if [ -z "$fg" ] && [ -n "$hud_pkg" ]; then
-        sf=/data/data/$hud_pkg/cache/kamifg_stats
-        if [ -f "$sf" ] && [ $(( $(date +%s) - $(stat -c %Y "$sf" 2>/dev/null || echo 0) )) -le 3 ]; then
-            fg="$hud_pkg"
-            [ -z "$want" ] && [ -n "$applied" ] && want="$applied"
+}
+
+screen_on() {
+    for light in /sys/class/backlight/*/brightness /sys/devices/platform/*/backlight/*/brightness; do
+        [ -r "$light" ] && read -r level < "$light" || continue
+        case "$level" in ''|*[!0-9]*) continue ;; esac
+        [ "$level" -gt 0 ]
+        return
+    done
+    dumpsys power 2>/dev/null | grep -qE 'mWakefulness=Awake|Display Power: state=ON|mInteractive=true'
+}
+
+sync_hud() {
+    if [ -z "$1" ] || [ -f "$D/hud_off" ]; then
+        if [ -n "$hud_pkg" ] || [ -f "$D/.hud_active" ]; then
+            am stopservice -n "$HUD" >/dev/null 2>&1
+            rm -f "$D/.hud_active"
         fi
+        hud_pkg= hud_seen= hud_tick=0
+        return
     fi
-    # leaving needs 2 s in a row (app-switch transitions can briefly focus something else)
-    if [ -z "$want" ] && [ -n "$applied" ]; then
-        miss=$((${miss:-0} + 1))
-        [ "$miss" -lt 2 ] && want="$applied"
-    else
-        miss=0
+    # フォーカスが安定してからサービスを起動し、短い画面遷移での起動連打を避ける。
+    if [ "$hud_seen" != "$1" ]; then hud_seen=$1; hud_tick=0; return; fi
+    hud_tick=$((hud_tick + 1))
+    if [ "$hud_pkg" != "$1" ] || [ "$hud_tick" -ge 30 ]; then
+        if [ "$hud_pkg" != "$1" ]; then
+            appops set io.kamifg.app SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1
+        fi
+        : > "$D/.hud_active"
+        am start-foreground-service -n "$HUD" >/dev/null 2>&1
+        hud_pkg=$1 hud_tick=0
+    fi
+}
+
+watch_once() {
+    update_config
+    sync_logger
+    interval=5 fg= want=
+    # 検証済みの名前をまとめて渡し、対象が多くても待機中の /proc 走査は一度だけにする。
+    if [ -n "$packages" ] && [ -n "$(pidof $packages 2>/dev/null)" ] && screen_on; then
+        interval=1
+        top=$(dumpsys window displays 2>/dev/null | grep -m1 'mFocusedApp=' |
+            sed -n 's/.* u[0-9]* \([^/ ]*\)\/.*/\1/p')
+        for item in $targets; do
+            [ "$top" = "${item%%:*}" ] || continue
+            pidof "$top" >/dev/null 2>&1 || break
+            fg=$top
+            case "${item#*:}" in
+                0:*) ;;
+                -1:*) want="$fg:game:${item##*:}" ;;
+                *) pair=${item#*:}; want="$fg:panel:${pair%%:*}" ;;
+            esac
+            break
+        done
     fi
     if [ "$want" != "$applied" ]; then
-        if [ -n "$want" ]; then apply "${want##*:}"; else restore_state; fi
-        applied="$want"
-    fi
-    # the settings app's HUD runs only while a game with KamiFG is in front
-    # HUD start/stop only after 2 s in the same state: a stop that reaches the service
-    # before it called startForeground() crashes the app (games flip focus while starting)
-    if [ "$fg" = "${hud_seen:-}" ]; then hud_stable=$((${hud_stable:-0} + 1)); else hud_stable=0; hud_seen="$fg"; fi
-    if [ "$hud_stable" -lt 2 ]; then
-        :
-    elif [ -n "$fg" ] && [ ! -f $D/hud_off ]; then
-        hud_tick=$((hud_tick + 1))
-        # (re)start on entering the game, and every 30 s while it stays in front (harmless if running)
-        if [ "$fg" != "$hud_pkg" ] || [ "$hud_tick" -ge 30 ]; then
-            # granted from here (root daemon): some ROMs refuse appops from an app's su shell
-            if [ "$fg" != "$hud_pkg" ]; then
-                g=$(appops set io.kamifg.app SYSTEM_ALERT_WINDOW allow 2>&1)
-                st=$(am start-foreground-service -n io.kamifg.app/.OverlayService 2>&1 | tail -1)
-                # one line per game start, for the diagnostic log
-                hl=$D/log/hud.txt
-                [ -f $hl ] && [ "$(wc -c < $hl)" -gt 16384 ] && mv -f $hl $hl.old
-                echo "$(date '+%m-%d %T') $fg grant=${g:-ok} now=$(appops get io.kamifg.app SYSTEM_ALERT_WINDOW 2>&1 | head -1) start=$st" >> $hl
-            else
-                am start-foreground-service -n io.kamifg.app/.OverlayService >/dev/null 2>&1
-            fi
-            hud_pkg="$fg"
-            hud_tick=0
+        if release_all; then
+            case "$want" in
+                *:game:*) apply_game "$fg" "${want##*:}" && applied=$want ;;
+                *:panel:*) apply "${want##*:}" && applied=$want || restore_state ;;
+            esac
         fi
-    elif [ -n "$hud_pkg" ]; then
-        am stopservice -n io.kamifg.app/.OverlayService >/dev/null 2>&1
-        hud_pkg=""
+    elif [ -z "$applied" ] && { [ -f "$SAVE" ] || [ -f "$GAME" ]; }; then
+        release_all
     fi
-    # after a restore: make sure the display policy really left the locked rate
-    if [ -z "$want" ] && [ "${verify:-0}" -gt 0 ]; then
-        verify=$((verify - 1))
-        lo=$(dumpsys SurfaceFlinger 2>/dev/null | grep -m1 -o 'primaryRanges={physical=\[[0-9.]*' | sed 's/.*\[//')
-        lo=${lo%%.*}
-        if [ -n "$lo" ] && [ -n "$locked_hz" ] && [ "$lo" = "$locked_hz" ] && [ "${r_min%%.*}" != "$locked_hz" ]; then
-            service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1
-            if [ -n "$r_min" ] && [ "$r_min" != "null" ]; then settings put system min_refresh_rate "$r_min"; else settings delete system min_refresh_rate; fi
-            settings put system peak_refresh_rate 60
-            if [ -n "$r_peak" ] && [ "$r_peak" != "null" ]; then settings put system peak_refresh_rate "$r_peak"; else settings delete system peak_refresh_rate; fi
+    sync_hud "$fg"
+}
+
+stop_watcher() {
+    if [ -s "$PIDF" ] && read -r previous < "$PIDF" && is_watcher "$previous"; then
+        kill -TERM "$previous" 2>/dev/null
+        count=0
+        while is_watcher "$previous"; do
+            [ "$count" -lt 70 ] || return 1
+            sleep 0.1
+            count=$((count + 1))
+        done
+    fi
+    rm -f "$PIDF"
+    stop_old_loggers
+    sync_hud ""
+    release_all
+}
+
+cleanup() {
+    trap '' TERM INT
+    release_all
+    sync_hud ""
+    stop_logger
+    rm -f "$PIDF"
+}
+
+case "$1" in
+    --stop) stop_watcher; exit $? ;;
+    --recover)
+        stop_watcher
+        result=$?
+        [ ! -s "$PIDF" ] || exit 1
+        service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1 || result=1
+        settings delete system min_refresh_rate >/dev/null || result=1
+        [ "$(settings get system min_refresh_rate)" = null ] || result=1
+        if [ ! -f "${0%/*}/disable" ]; then
+            setsid sh "$0" </dev/null >/dev/null 2>&1 &
         fi
-    fi
-    sleep 1
+        exit "$result" ;;
+esac
+
+# ハードリンクで PID の取得を排他にし、起動競合による二重復元を防ぐ。
+if [ -e "$PIDF" ]; then
+    if read -r previous < "$PIDF" && is_watcher "$previous"; then exit 0; fi
+    rm -f "$PIDF"
+fi
+echo $$ > "$PIDF.$$" || exit 1
+ln "$PIDF.$$" "$PIDF" 2>/dev/null || { rm -f "$PIDF.$$"; exit 0; }
+rm -f "$PIDF.$$"
+trap cleanup EXIT
+trap 'exit 0' TERM INT
+stop_old_loggers
+release_all
+sync_hud ""
+while true; do
+    watch_once
+    sleep "$interval"
 done

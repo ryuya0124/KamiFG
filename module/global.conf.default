@@ -10,6 +10,7 @@ hud_protect=1
 scene_cut=1
 passthrough_above=1
 min_source_fps=12
+refresh_hz=-1
 frame_rate_vote=1
 display_timing=1
 latency_margin_us=1500

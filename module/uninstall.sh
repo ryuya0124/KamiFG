@@ -1,17 +1,22 @@
 #!/system/bin/sh
-pkill -f kamifg-watch.sh 2>/dev/null
-service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1   # release a forced display mode
-if [ -f /data/adb/kamifg/.refresh_saved ]; then
-  S=/data/adb/kamifg/.refresh_saved
-  min=$(grep '^min=' $S | cut -d= -f2); peak=$(grep '^peak=' $S | cut -d= -f2)
-  if [ -n "$min" ] && [ "$min" != "null" ]; then settings put system min_refresh_rate "$min"; else settings delete system min_refresh_rate; fi
-  if [ -n "$peak" ] && [ "$peak" != "null" ]; then
-    settings put system peak_refresh_rate 60; settings put system peak_refresh_rate "$peak"
-  else
-    settings delete system peak_refresh_rate
-  fi
-  rm -f $S
+D=/data/adb/kamifg
+# 監視が落ちていても、同じ復元手順で固定とゲーム別指定を解除する。
+sh "${0%/*}/kamifg-watch.sh" --stop
+legacy=/data/local/tmp/kamifg
+if [ ! -L "$legacy" ] && [ -d "$legacy" ] && [ "$(stat -c %u "$legacy")" = 0 ]; then
+    for dir in lib models; do
+        [ ! -L "$legacy/$dir" ] || continue
+        if [ "$legacy/$dir" -ef "$D/runtime/$dir" ]; then
+            umount "$legacy/$dir" || exit 1
+        fi
+        case "$dir" in
+            lib) rm -f "$legacy"/lib/libQnnHtp*.so "$legacy"/lib/libQnnSystem.so "$legacy"/lib/libcdsprpc.so ;;
+            models) rm -f "$legacy"/models/kflow_v1.kfm "$legacy"/models/kdepth_v1.kfm ;;
+        esac
+        rmdir "$legacy/$dir" 2>/dev/null
+    done
+    rmdir "$legacy" 2>/dev/null
 fi
-rm -rf /data/local/tmp/kamifg
+# グローバル設定とゲーム別設定は再インストール用に残す。
+rm -rf "$D/runtime" "$D/.runtime_old" "$D/.runtime_new"
 pm uninstall io.kamifg.app >/dev/null 2>&1
-# keep /data/adb/kamifg (your per-game settings); delete it manually for a clean wipe

@@ -1,14 +1,34 @@
 #!/bin/bash
-# Builds the zygisk library, the settings app and the flashable module zip.
+# ネイティブライブラリ、管理アプリ、フラッシュ用モジュールを作成する。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
 VER=$(grep '^version=' "$ROOT/module/module.prop" | cut -d= -f2)
 OUT="$ROOT/dist"
 STAGE="$ROOT/build/stage"
 
-[ -f "$ROOT/third_party/qairt/include/QNN/QnnInterface.h" ] || python3 -I "$ROOT/tools/fetch-qairt.py"
+if [ "$(uname -s)" = Darwin ]; then
+    export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+    # Gradle が対応していない新しいシステム JDK の場合も、インストール済みの 21 を利用する。
+    if [ -z "${JAVA_HOME:-}" ] || "$JAVA_HOME/bin/java" -version 2>&1 | grep -Eq 'version "(2[7-9]|[3-9][0-9])'; then
+        if jdk=$(/usr/libexec/java_home -F -v 21 2>/dev/null); then export JAVA_HOME="$jdk"; fi
+    fi
+fi
+
+Q="$ROOT/third_party/qairt"
+# 中断したダウンロードをヘッダだけで完了と判定しない。
+required=(include/QNN/QnnInterface.h LICENSE.pdf lib/aarch64-android/libQnn{Htp,HtpPrepare,System}.so)
+for v in 73 75 79 81; do
+    required+=("lib/aarch64-android/libQnnHtpV${v}Stub.so" "lib/hexagon-v$v/unsigned/libQnnHtpV${v}Skel.so")
+done
+for file in "${required[@]}"; do
+    [ -s "$Q/$file" ] || { python3 -I "$ROOT/tools/fetch-qairt.py"; break; }
+done
 python3 -I "$ROOT/build-native.py"
-(cd "$ROOT/app" && ./gradlew --offline -q assembleRelease -Pkotlin.compiler.execution.strategy=in-process)
+(
+    cd "$ROOT/app"
+    args=(-q assembleRelease -Pkotlin.compiler.execution.strategy=in-process)
+    ./gradlew --offline "${args[@]}" || ./gradlew "${args[@]}"
+)
 
 rm -rf "$STAGE" && mkdir -p "$STAGE/zygisk" "$STAGE/qnn" "$STAGE/models" "$OUT"
 cp -r "$ROOT/module/." "$STAGE/"
@@ -24,6 +44,6 @@ cp "$ROOT/THIRD_PARTY.md" "$STAGE/licenses/"
 
 ZIP="$OUT/KamiFG-$VER.zip"
 rm -f "$ZIP"
-(cd "$STAGE" && zip -qr -9 "$ZIP" . -x '*.tmp')
+(cd "$STAGE" && zip -qr -9 "$ZIP" . -x '*.tmp' '*.DS_Store' '*/._*')
 cp "$ROOT/app/app/build/outputs/apk/release/app-release.apk" "$OUT/KamiFG-$VER.apk"
 ls -la "$ZIP" "$OUT/KamiFG-$VER.apk"

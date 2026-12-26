@@ -6,6 +6,16 @@ VER=$(grep '^version=' "$ROOT/module/module.prop" | cut -d= -f2)
 OUT="$ROOT/dist"
 STAGE="$ROOT/build/stage"
 
+# 署名設定がない場合は、前回の APK を誤って配布しないようビルド前に止める。
+export KAMIFG_SIGNING_PROPERTIES="${KAMIFG_SIGNING_PROPERTIES:-$ROOT/.signing/signing.properties}"
+if [[ "$KAMIFG_SIGNING_PROPERTIES" != /* ]]; then
+    KAMIFG_SIGNING_PROPERTIES="$ROOT/$KAMIFG_SIGNING_PROPERTIES"
+fi
+if [[ ! -f "$KAMIFG_SIGNING_PROPERTIES" || ! -r "$KAMIFG_SIGNING_PROPERTIES" ]]; then
+    echo "リリース署名設定を読み込めません。KAMIFG_SIGNING_PROPERTIES または .signing/signing.properties を確認してください。" >&2
+    exit 1
+fi
+
 if [ "$(uname -s)" = Darwin ]; then
     export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
     # Gradle が対応していない新しいシステム JDK の場合も、インストール済みの 21 を利用する。
@@ -45,5 +55,5 @@ cp "$ROOT/THIRD_PARTY.md" "$STAGE/licenses/"
 ZIP="$OUT/KamiFG-$VER.zip"
 rm -f "$ZIP"
 (cd "$STAGE" && zip -qr -9 "$ZIP" . -x '*.tmp' '*.DS_Store' '*/._*')
-cp "$ROOT/app/app/build/outputs/apk/release/app-release.apk" "$OUT/KamiFG-$VER.apk"
+cp "$STAGE/KamiFG.apk" "$OUT/KamiFG-$VER.apk"
 ls -la "$ZIP" "$OUT/KamiFG-$VER.apk"

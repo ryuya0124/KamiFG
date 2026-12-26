@@ -1,6 +1,6 @@
 id=kamifg
 name=KamiFG Galaxy Edition (GPU+NPU Frame Generation)
-version=v1.8.0-galaxy.1
-versionCode=180
+version=v1.8.0-galaxy.2
+versionCode=181
 author=Rakkashin / Galaxy Fork by ryuya0124
 description=Galaxy LTPO/ARR 対応の Vulkan・OpenGL ES フレーム補間。GameManager 連携とゲーム別の Hz 投票、静止時・発熱時の NPU 省電力制御。KamiFG アプリで設定できます。

@@ -137,6 +137,8 @@ flowchart TB
 ### ビルド
 Linux または macOS で Android SDK 37、NDK、JDK 21、Python 3、glslangValidator、zip を用意してください。spirv-opt は任意です。NDK 付属の LLVM を自動選択します。
 
+配布用ビルドには署名鍵が必要です。`storeFile`、`storePassword`、`keyAlias`、`keyPassword` を `.signing/signing.properties` に設定してください。別の設定ファイルを使う場合は `KAMIFG_SIGNING_PROPERTIES` で指定できます。`storeFile` の相対パスは設定ファイルの場所が基準です。
+
     ./build-all.sh
 
 Qualcomm AI Runtime (ヘッダと HTP ランタイム) は初回ビルド時に `tools/fetch-qairt.py` が公開 SDK から
@@ -179,7 +181,11 @@ flowchart LR
   bundled QAIRT when a device's own QNN refuses app sessions.
 
 Install the release zip with KernelSU/Magisk/APatch and reboot, then pick a game and a preset in
-the KamiFG app. **Galaxy LTPO 120** uses GameManager and per-window frame rate requests while keeping the system minimum unchanged. **System default** leaves refresh control to Android. An explicit **panel lock** changes the system limits temporarily. Use **Status → Emergency LTPO recovery** to clear a stuck minimum. Turn on **Verbose log** to collect logs. Build with `./build-all.sh`.
+the KamiFG app. **Galaxy LTPO 120** uses GameManager and per-window frame rate requests while keeping the system minimum unchanged. **System default** leaves refresh control to Android. An explicit **panel lock** changes the system limits temporarily. Use **Status → Emergency LTPO recovery** to clear a stuck minimum. Turn on **Verbose log** to collect logs.
+
+To build with `./build-all.sh`, set `storeFile`, `storePassword`, `keyAlias` and `keyPassword` in
+`.signing/signing.properties` or the file specified by `KAMIFG_SIGNING_PROPERTIES`.
+Relative keystore paths resolve from the properties file's directory.
 
 ## License
 

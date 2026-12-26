@@ -98,6 +98,13 @@ exec /bin/sleep 30
 '''
 
 
+def prepare_runtime(root, data, legacy):
+    source = (MODULE / 'runtime.sh').read_text()
+    source = source.replace('/data/adb/kamifg', data).replace('/data/local/tmp/kamifg', legacy)
+    (root / 'mounts').touch()
+    (root / 'runtime.sh').write_text(source.replace('/proc/self/mounts', '"$ROOT/mounts"'))
+
+
 class WatchTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -379,7 +386,7 @@ class WatchTests(unittest.TestCase):
             (self.root / 'runtime').mkdir()
             uninstall = self.root / 'uninstall.sh'
             source = (MODULE / 'uninstall.sh').read_text()
-            source = source.replace('/data/adb/kamifg', '"$ROOT"').replace('/data/local/tmp/kamifg', '"$ROOT/old"')
+            prepare_runtime(self.root, '"$ROOT"', '"$ROOT/old"')
             uninstall.write_text('pm() { echo "$*" >> "$ROOT/events"; }\n' + source)
             subprocess.run(['sh', uninstall], env=self.env, check=True, timeout=5)
             logger.wait(timeout=2)

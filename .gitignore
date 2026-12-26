@@ -19,3 +19,7 @@ third_party/qairt/
 *.ppm
 train/
 app/.kotlin/
+.signing/
+*.keystore
+*.jks
+signing.properties

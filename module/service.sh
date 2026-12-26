@@ -1,8 +1,6 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
-D=/data/adb/kamifg
-DST=$D/runtime
-LEGACY=/data/local/tmp/kamifg
+. "$MODDIR/runtime.sh" || exit 1
 mkdir -p "$D/apps" "$D/log"
 chmod 0711 "$D"
 chmod 0700 "$D/apps" "$D/log"
@@ -41,45 +39,6 @@ htp_generation() {
         esac ;;
     esac
 }
-
-# 互換パスのうち、展開先と同じ実体を参照しているマウントだけを解除する。
-unmount_runtime() {
-    for dir in lib models; do
-        if [ ! -L "$LEGACY" ] && [ ! -L "$LEGACY/$dir" ] && [ "$LEGACY/$dir" -ef "$DST/$dir" ]; then
-            umount "$LEGACY/$dir" || return 1
-        fi
-    done
-}
-
-# 旧パスにはセルフテスト設定などもあるため、所有者と実体を確認して対象だけを消す。
-clean_legacy_dir() (
-    [ ! -L "$1" ] && cd -P "$1" || exit 1
-    [ "$PWD" = "$LEGACY/$1" ] && [ "$(stat -c %u .)" = 0 ] || exit 1
-    case "$1" in
-        lib) rm -f libQnn*.so libcdsprpc.so ;;
-        models) rm -f kflow_v1.kfm kdepth_v1.kfm ;;
-    esac
-)
-
-remove_runtime() (
-    unmount_runtime || exit 1
-    # 他のマウントをたどって削除しない。読み取りエラー時も削除を見送る。
-    for path in "$DST" "$D/.runtime_old" "$D/.runtime_new"; do
-        [ -e "$path" ] || continue
-        grep -Fq -e " $path " -e " $path/" /proc/self/mounts
-        [ "$?" = 1 ] || exit 1
-    done
-    rm -rf "$DST" "$D/.runtime_old" "$D/.runtime_new" || exit 1
-    [ -d "$LEGACY" ] && [ ! -L "$LEGACY" ] || exit 0
-    cd -P "$LEGACY" || exit 1
-    [ "$PWD" = "$LEGACY" ] && [ "$(stat -c %u .)" = 0 ] || exit 1
-    for dir in lib models; do
-        [ -d "$dir" ] && [ ! -L "$dir" ] || continue
-        grep -Fq -e " $LEGACY " -e " $LEGACY/$dir " -e " $LEGACY/$dir/" /proc/self/mounts
-        [ "$?" = 1 ] || exit 1
-        clean_legacy_dir "$dir" || exit 1
-    done
-)
 
 install_runtime() {
     generations=$(htp_generation)
@@ -133,19 +92,28 @@ $sources"
     rm -rf "$D/.runtime_old"
 }
 
-# /data/adb 自体の権限は変更しない。親を通過できないアプリ用に旧パスへ読み取り専用で公開する。
+# zygote 起動後も別のマウント名前空間から読めるよう、同じ実体を旧パスにも置く。
 expose_runtime() (
-    [ ! -L "$LEGACY" ] && mkdir -p "$LEGACY" && cd -P "$LEGACY" || exit 1
-    [ "$PWD" = "$LEGACY" ] && [ "$(stat -c %u .)" = 0 ] || exit 1
-    chmod 0755 . || exit 1
-    # 旧パス直下のセルフテスト設定は隠さず、ライブラリとモデルだけを共有する。
+    unmount_runtime || exit 1
+    [ ! -L "$LEGACY" ] && mkdir -p "$LEGACY" && enter_legacy || exit 1
     for dir in lib models; do
         [ ! -L "$dir" ] && mkdir -p "$dir" && [ "$(stat -c %u "$dir")" = 0 ] || exit 1
-        [ "$dir" -ef "$DST/$dir" ] && continue
-        grep -q " $LEGACY/$dir " /proc/self/mounts && exit 1
+    done
+    chmod 0755 . lib models && chcon u:object_r:apk_data_file:s0 . lib models || exit 1
+
+    for dir in lib models; do
         clean_legacy_dir "$dir" || exit 1
-        mount -o bind "$DST/$dir" "$dir" || exit 1
-        mount -o remount,bind,ro "$DST/$dir" "$dir" || { umount "$dir"; exit 1; }
+        for src in "$DST/$dir"/*; do
+            [ -f "$src" ] && [ ! -L "$src" ] || exit 1
+            dst="$dir/${src##*/}"
+            [ ! -L "$dst" ] && [ ! -d "$dst" ] || exit 1
+            [ "$src" -ef "$dst" ] && continue
+            # 別ファイルシステムなどでハードリンクを作れない場合だけコピーする。
+            if ! ln -f "$src" "$dst"; then
+                cp -p "$src" "$dst" && chmod 0644 "$dst" &&
+                    chcon u:object_r:apk_data_file:s0 "$dst" || exit 1
+            fi
+        done
     done
 )
 
@@ -175,7 +143,7 @@ setsid sh "$MODDIR/kamifg-watch.sh" </dev/null >/dev/null 2>&1 &
 (
   while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 3; done
   APK="$MODDIR/KamiFG.apk"
-  APK_VC=35
+  APK_VC=36
   if [ -f "$APK" ]; then
     VC=$(dumpsys package io.kamifg.app 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/')
     if [ -z "$VC" ] || [ "$VC" -lt "$APK_VC" ] 2>/dev/null; then

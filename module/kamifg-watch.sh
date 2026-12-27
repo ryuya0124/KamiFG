@@ -382,7 +382,8 @@ release_all
 sync_hud ""
 # 読み取れるパスを起動時に一度だけ位置パラメータへ保存し、空白を含む名前もそのまま渡す。
 set --
-for light in /sys/class/backlight/*/brightness /sys/devices/platform/*/backlight/*/brightness; do
+for light in /sys/class/backlight/*/brightness /sys/devices/platform/*/backlight/*/brightness \
+             /sys/class/leds/*backlight*/brightness; do
     [ -r "$light" ] && set -- "$@" "$light"
 done
 while true; do

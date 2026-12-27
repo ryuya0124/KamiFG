@@ -235,6 +235,19 @@ class WatchTests(unittest.TestCase):
         self.cycle(30)
         self.assertNotIn('dumpsys power', self.events)
 
+    def test_arrows_m08_led_backlight(self):
+        # M08 では backlight クラスが空で、輝度は LED クラスからのみ読み取れる。
+        panel = self.root / 'sys/class/leds/lcd-backlight'
+        panel.parent.mkdir(parents=True)
+        self.screen.parent.rename(panel)
+        self.cycle(6)
+        (panel / 'brightness').write_text('0\n')
+        self.cycle(30)
+        (panel / 'brightness').write_text('20\n')
+        self.cycle(6)
+        self.assertNotIn('dumpsys power', self.events)
+        self.assertEqual(self.poll_calls, ('', ''))
+
     def test_idle_config_cache_and_atomic_replace(self):
         self.configure()
         self.cycle(6)

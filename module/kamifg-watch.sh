@@ -1,8 +1,9 @@
 #!/system/bin/sh
-# ゲームが起動していない間は設定の変化とプロセスだけを確認する。
+# 消灯中は復元が済んだら、通常はバックライトだけを確認する。
 D=/data/adb/kamifg
 SAVE=$D/.refresh_saved
 GAME=$D/.game_saved
+STAMP=$D/.conf.stamp
 PIDF=$D/.watch.pid
 LOGPID=$D/.logcat.pid
 LOGFILE=$D/log/kamifg.log
@@ -187,7 +188,6 @@ release_all() {
     [ ! -f "$SAVE" ] && [ ! -f "$GAME" ]
 }
 
-# 同じ秒内のアトミックな差し替えも検出する。内容の再読込は変更時だけ行う。
 read_conf() {
     # 空白と行末コメントの扱いをネイティブ側に合わせる。
     while IFS='= 	' read -r key value rest || [ -n "$key" ]; do
@@ -202,9 +202,21 @@ read_conf() {
 }
 
 update_config() {
-    stamp=$(stat -c '%n:%i:%y:%s' "$D/global.conf" "$D"/apps/*.conf 2>/dev/null)
-    [ "${signature-unset}" != "$stamp" ] || return 0
-    signature=$stamp
+    # ファイルの追加・削除は一覧で、同名への差し替えは親ディレクトリの更新時刻でも検出する。
+    # 秒単位で比較するシェルでも同じ秒の更新を拾うため、スタンプが厳密に新しい場合だけ省略する。
+    config_files= changed=0
+    for file in "$D" "$D/apps" "$D/global.conf" "$D"/apps/*.conf; do
+        [ -e "$file" ] || continue
+        config_files="$config_files $file"
+        [ "$STAMP" -nt "$file" ] || changed=1
+    done
+    if [ "$changed" = 0 ] && [ "$config_files" = "$loaded_files" ]; then
+        return 0
+    fi
+
+    # 読込中の変更を次の周期で拾えるよう先に記録する。書き込めなければ毎回読み直す。
+    loaded_files=
+    echo > "$STAMP" && loaded_files=$config_files
     enabled=1 verbose=0 hz=-1 target=120
     [ ! -f "$D/global.conf" ] || read_conf "$D/global.conf"
     master=$enabled debug=$verbose default_hz=$hz default_target=$target
@@ -228,13 +240,16 @@ update_config() {
 }
 
 screen_on() {
-    for light in /sys/class/backlight/*/brightness /sys/devices/platform/*/backlight/*/brightness; do
-        [ -r "$light" ] && read -r level < "$light" || continue
-        case "$level" in ''|*[!0-9]*) continue ;; esac
-        [ "$level" -gt 0 ]
+    if [ "$#" -eq 0 ]; then
+        dumpsys power 2>/dev/null | grep -qE 'mWakefulness=Awake|Display Power: state=ON|mInteractive=true'
         return
+    fi
+    for light in "$@"; do
+        read -r level 2>/dev/null < "$light" || continue
+        case "$level" in ''|*[!0-9]*) continue ;; esac
+        [ "$level" -gt 0 ] && return 0
     done
-    dumpsys power 2>/dev/null | grep -qE 'mWakefulness=Awake|Display Power: state=ON|mInteractive=true'
+    return 1
 }
 
 sync_hud() {
@@ -260,11 +275,25 @@ sync_hud() {
 }
 
 watch_once() {
+    if ! screen_on "$@"; then
+        interval=30
+        if [ -n "$applied" ] || [ -f "$SAVE" ] || [ -f "$GAME" ] ||
+           [ -n "$hud_pkg" ] || [ -f "$D/.hud_active" ]; then
+            release_all
+            sync_hud ""
+        fi
+        # 消灯直前にフォーカスを得ただけの場合も、再点灯後に改めて安定を確認する。
+        hud_seen= hud_tick=0
+        [ "$debug" = 1 ] || return 0
+        update_config
+        sync_logger
+        return 0
+    fi
     update_config
     sync_logger
-    interval=5 fg= want=
+    interval=6 fg= want=
     # 検証済みの名前をまとめて渡し、対象が多くても待機中の /proc 走査は一度だけにする。
-    if [ -n "$packages" ] && [ -n "$(pidof $packages 2>/dev/null)" ] && screen_on; then
+    if [ -n "$packages" ] && [ -n "$(pidof $packages 2>/dev/null)" ]; then
         interval=1
         top=$(dumpsys window displays 2>/dev/null | grep -m1 'mFocusedApp=' |
             sed -n 's/.* u[0-9]* \([^/ ]*\)\/.*/\1/p')
@@ -311,6 +340,10 @@ stop_watcher() {
 
 cleanup() {
     trap '' TERM INT
+    if [ -n "$sleep_pid" ]; then
+        kill "$sleep_pid" 2>/dev/null
+        wait "$sleep_pid" 2>/dev/null
+    fi
     release_all
     sync_hud ""
     stop_logger
@@ -340,12 +373,23 @@ fi
 echo $$ > "$PIDF.$$" || exit 1
 ln "$PIDF.$$" "$PIDF" 2>/dev/null || { rm -f "$PIDF.$$"; exit 0; }
 rm -f "$PIDF.$$"
+sleep_pid=
 trap cleanup EXIT
 trap 'exit 0' TERM INT
-stop_old_loggers
+# 旧版のログ収集プロセスの探索は service.sh からの --stop で済ませる。
+stop_logger
 release_all
 sync_hud ""
+# 読み取れるパスを起動時に一度だけ位置パラメータへ保存し、空白を含む名前もそのまま渡す。
+set --
+for light in /sys/class/backlight/*/brightness /sys/devices/platform/*/backlight/*/brightness; do
+    [ -r "$light" ] && set -- "$@" "$light"
+done
 while true; do
-    watch_once
-    sleep "$interval"
+    watch_once "$@"
+    # 消灯中の待機は --stop の猶予より長い。待機中も TERM を受け取れるようにする。
+    sleep "$interval" &
+    sleep_pid=$!
+    wait "$sleep_pid"
+    sleep_pid=
 done

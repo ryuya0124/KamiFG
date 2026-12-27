@@ -70,16 +70,20 @@ cmd() {
 service() { record service "$@"; }
 am() { record am "$@"; }
 appops() { record appops "$@"; }
+# バックグラウンドで待機する場合も親からの合図を読めるようにする。
+exec 3<&0
 sleep() {
     echo "$1"
-    read -r step || exit 0
+    read -r step <&3 || exit 0
 }
 mkdir -p "$ROOT/proc/$$"
 printf '%s\000' sh "$0" > "$ROOT/proc/$$/cmdline"
 '''
 
 STAT = r'''#!/usr/bin/env python3
-import pathlib, sys
+import os, pathlib, sys
+with (pathlib.Path(os.environ['ROOT']) / 'stat_calls').open('a') as log:
+    print(*sys.argv[1:], file=log)
 for name in sys.argv[3:]:
     try:
         st = pathlib.Path(name).stat()
@@ -127,6 +131,8 @@ class WatchTests(unittest.TestCase):
                  'DisplayMode{id=1, vsync=1, width=1440, height=3120, fps=120.00001, group=1}, '
                  'DisplayMode{id=3, width=1440, height=3120, peakRefreshRate=89.9999}]')
         self.put('events', '')
+        (self.root / 'stat_calls').touch()
+        (self.root / 'pidof_calls').touch()
         self.watcher = self.root / 'kamifg-watch.sh'
         script = (MODULE / self.watcher.name).read_text().replace('/data/adb/kamifg', '"$ROOT"')
         self.watcher.write_text(MOCK + script.replace('/sys/', '$ROOT/sys/').replace('/proc/', '$ROOT/proc/'))
@@ -145,6 +151,10 @@ class WatchTests(unittest.TestCase):
     @property
     def events(self):
         return (self.root / 'events').read_text()
+
+    @property
+    def poll_calls(self):
+        return tuple((self.root / name).read_text() for name in ('stat_calls', 'pidof_calls'))
 
     def cycle(self, interval=1):
         if not self.proc:
@@ -176,31 +186,87 @@ class WatchTests(unittest.TestCase):
                 self.assertFalse((self.root / '.watch.pid').exists())
 
     def test_idle_no_binder_calls(self):
-        self.screen.unlink()
-        self.cycle(5)
+        self.cycle(6)
         self.configure(enabled=0, hz=120, debug=1)
         self.running()
-        self.cycle(5)
+        self.cycle(6)
         self.configure()
         self.put('global.conf', 'enabled=0')
-        self.cycle(5)
+        self.cycle(6)
         (self.root / ('running.' + PKG)).unlink()
         self.put('global.conf', 'enabled=1')
-        self.cycle(5)
-        self.cycle(5)
+        self.cycle(6)
+        self.cycle(6)
         self.assertFalse(self.events.strip())
+
+    def test_screen_off_skips_config_and_processes(self):
+        self.configure()
+        self.running()
+        self.screen.write_text('0\n')
+        self.cycle(30)
+        self.configure(target=90)
+        self.cycle(30)
+        self.assertEqual(self.poll_calls, ('', ''))
+        self.assertFalse((self.root / '.conf.stamp').exists())
+        self.assertFalse(self.events.strip())
+        self.screen.write_text('20\n')
+        self.cycle()
+        self.assertIn('cmd game set --fps 90 ' + PKG, self.events)
+
+    def test_screen_off_term_interrupts_sleep(self):
+        self.screen.write_text('0\n')
+        self.cycle(30)
+        # 次の周期の合図を送らず、入力も閉じないまま終了できることを確認する。
+        self.proc.terminate()
+        self.assertEqual(self.proc.wait(timeout=4), 0)
+        self.assertFalse((self.root / '.watch.pid').exists())
+
+    def test_cached_backlights(self):
+        self.screen.write_text('0\n')
+        second = self.root / 'sys/devices/platform/display/backlight/second/brightness'
+        second.parent.mkdir(parents=True)
+        second.write_text('10\n')
+        self.cycle(6)
+        second.write_text('0\n')
+        # 起動後に増えたパスは再探索しない。
+        extra = self.screen.parent.parent / 'extra/brightness'
+        extra.parent.mkdir()
+        extra.write_text('10\n')
+        self.cycle(30)
+        self.assertNotIn('dumpsys power', self.events)
+
+    def test_idle_config_cache_and_atomic_replace(self):
+        self.configure()
+        self.cycle(6)
+        stamp = self.root / '.conf.stamp'
+        # 実時間を待たず、全ファイルと両ディレクトリがスタンプより古い状態を作る。
+        for path in (self.root, self.app.parent, self.root / 'global.conf', self.app):
+            os.utime(path, (1, 1))
+        os.utime(stamp, (2, 2))
+        self.cycle(6)
+        self.assertEqual(stamp.stat().st_mtime, 2)
+        self.assertEqual(self.poll_calls, ('', (PKG + '\n') * 2))
+
+        # ファイルの更新時刻は元のまま、親ディレクトリの更新時刻だけがスタンプと同じ秒になる。
+        replacement = self.app.with_suffix('.conf.tmp')
+        replacement.write_text(self.app.read_text().replace('enabled=1', 'enabled=0'))
+        os.utime(replacement, (1, 1))
+        replacement.replace(self.app)
+        os.utime(self.app.parent, (2, 2))
+        self.cycle(6)
+        self.assertEqual((self.root / 'pidof_calls').read_text(), (PKG + '\n') * 2)
 
     def test_multiple_targets_and_live_disable(self):
         self.configure()
         self.put('apps/a.other.conf', 'enabled=1')
-        self.cycle(5)
+        self.cycle(6)
         self.assertIn('a.other ' + PKG, (self.root / 'pidof_calls').read_text())
         self.running()
         self.cycle()
         self.assertIn('cmd game set --fps 120 ' + PKG, self.events)
         self.put('global.conf', 'enabled=0')
-        self.cycle(5)
-        self.cycle(5)
+        self.cycle(6)
+        self.cycle(6)
         self.assertEqual(self.events.count('cmd game set --fps 0 ' + PKG), 1)
         self.assertEqual(self.events.count('dumpsys window displays'), 1)
 
@@ -211,14 +277,25 @@ class WatchTests(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.events.count('cmd game set --fps 120 ' + PKG), 1)
         self.assertIn('am start-foreground-service', self.events)
+        before_off = self.poll_calls
         self.screen.write_text('0\n')
-        self.cycle(5)
+        self.cycle(30)
         self.assertIn('cmd game set --fps 0 ' + PKG, self.events)
         self.assertIn('am stopservice', self.events)
+        self.assertFalse((self.root / '.game_saved').exists())
+        self.assertFalse((self.root / '.hud_active').exists())
         self.assertEqual(self.events.count('dumpsys window displays'), 2)
         self.assertNotIn('settings ', self.events)
         self.assertNotIn('SurfaceFlinger', self.events)
         self.assertNotIn('dumpsys power', self.events)
+        after_restore = self.events
+        self.configure(target=90)
+        self.cycle(30)
+        self.assertEqual(self.events, after_restore)
+        self.assertEqual(self.poll_calls, before_off)
+        self.screen.write_text('20\n')
+        self.cycle()
+        self.assertIn('cmd game set --fps 90 ' + PKG, self.events)
 
     def test_game_mode_snapshot_and_background(self):
         self.running()
@@ -315,7 +392,7 @@ class WatchTests(unittest.TestCase):
         self.put('.refresh_saved', 'min=120.0\npeak=120.0')
         self.put('refresh_rate_mode', '1')
         self.app.unlink()
-        self.cycle(5)
+        self.cycle(6)
         self.assertIn('settings delete system min_refresh_rate', self.events)
         self.assertIn('cmd game set --fps 0 ' + PKG, self.events)
         self.assertFalse((self.root / '.game_saved').exists())
@@ -325,19 +402,38 @@ class WatchTests(unittest.TestCase):
         self.put('.refresh_saved', 'min=60.0\npeak=60.0')
         self.put('refresh_rate_mode', '0')
         self.put('fail', '1')
-        self.cycle(5)
+        self.cycle(6)
         self.assertTrue((self.root / '.refresh_saved').exists())
         (self.root / 'fail').unlink()
-        self.cycle(5)
+        self.cycle(6)
         self.assertEqual((self.root / 'min_refresh_rate').read_text().strip(), '60.0')
         self.assertFalse((self.root / '.refresh_saved').exists())
+
+    def test_screen_off_retries_panel_restore(self):
+        self.running()
+        self.configure(90)
+        self.put('min_refresh_rate', '60.0')
+        self.cycle()
+        self.assertEqual((self.root / 'min_refresh_rate').read_text().strip(), '90.0')
+        before_off = self.poll_calls
+        self.screen.write_text('0\n')
+        self.put('fail', '1')
+        self.cycle(30)
+        self.assertTrue((self.root / '.refresh_saved').exists())
+        (self.root / 'fail').unlink()
+        self.cycle(30)
+        self.assertEqual((self.root / 'min_refresh_rate').read_text().strip(), '60.0')
+        self.assertFalse((self.root / '.refresh_saved').exists())
+        self.assertEqual(self.poll_calls, before_off)
 
     def test_no_backlight_and_rejected_game(self):
         self.screen.unlink()
         self.configure()
         self.running()
         self.put('power', 'mWakefulness=Asleep')
-        self.cycle(5)
+        self.cycle(30)
+        self.assertIn('dumpsys power', self.events)
+        self.assertEqual(self.poll_calls, ('', ''))
         self.assertNotIn('dumpsys window', self.events)
         self.put('power', 'mWakefulness=Awake')
         self.put('reject', '1')
@@ -349,7 +445,7 @@ class WatchTests(unittest.TestCase):
 
     def test_single_logger_and_watcher(self):
         self.configure(debug=1)
-        self.cycle(5)
+        self.cycle(6)
         pidfile = self.root / '.logcat.pid'
         pid = int(pidfile.read_text())
         for _ in range(100):
@@ -357,14 +453,15 @@ class WatchTests(unittest.TestCase):
                 break
             time.sleep(.01)
         subprocess.run(['sh', self.watcher], stdin=subprocess.DEVNULL, env=self.env, check=True, timeout=3)
-        self.cycle(5)
+        self.cycle(6)
         self.put('global.conf', 'enabled=1\ndebug_log=1')
         self.app.unlink()
-        self.cycle(5)
+        self.cycle(6)
         self.assertEqual(pid, int(pidfile.read_text()))
         self.assertEqual(self.events.count('logcat -v threadtime -s kamifg:V'), 1)
+        self.screen.write_text('0\n')
         self.put('global.conf', 'enabled=1\ndebug_log=0')
-        self.cycle(5)
+        self.cycle(30)
         self.assertFalse(pidfile.exists())
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
